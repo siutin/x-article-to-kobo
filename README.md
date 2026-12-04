@@ -7,6 +7,8 @@ locally; optionally, send it straight to a Google Drive folder
 
 No build step, no backend, no tracking. Plain Manifest V3 JavaScript.
 
+![Popup: detected article with EPUB/PDF, Download and To Drive actions](assets/screenshot-popup.png)
+
 ## Features
 
 - **Detects X Articles** on `x.com/<user>/article/<id>` and `x.com/i/article/<id>`
