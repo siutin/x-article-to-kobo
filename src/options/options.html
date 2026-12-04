@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>x-article-to-kobo settings</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 560px; margin: 32px auto; padding: 0 16px; color: #0f1419; }
+  h1 { font-size: 18px; }
+  h2 { font-size: 14px; margin-top: 28px; }
+  label { display: block; font-size: 13px; margin-bottom: 4px; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 8px; font-size: 13px; border: 1px solid #cfd9de; border-radius: 6px; }
+  button { padding: 8px 16px; font-size: 13px; font-weight: 600; border: none; border-radius: 6px; cursor: pointer; background: #1d9bf0; color: #fff; margin-top: 8px; }
+  button.secondary { background: #eff3f4; color: #0f1419; }
+  #msg { font-size: 13px; margin-top: 8px; }
+  #msg.ok { color: #0f8a3c; }
+  #msg.err { color: #c01f1f; }
+  #drivestate { font-size: 13px; padding: 10px 12px; border-radius: 6px; background: #f7f9f9; margin-bottom: 8px; }
+  code { background: #eff3f4; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>x-article-to-kobo settings</h1>
+
+<h2>Google Drive upload (optional)</h2>
+<div id="drivestate">…</div>
+<div id="drivebody"></div>
+
+<h2>Destination folder</h2>
+<label for="folder">Drive path — folders are found or created per segment</label>
+<input type="text" id="folder" value="/Rakuten Kobo/">
+<br>
+<button id="save">Save</button>
+<p id="msg"></p>
+
+<script src="options.js"></script>
+</body>
+</html>
