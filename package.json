@@ -1,0 +1,20 @@
+{
+  "name": "x-article-to-kobo",
+  "version": "1.0.0",
+  "description": "X Articles to EPUB/PDF, optionally to Google Drive for Kobo",
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "lint": "eslint ."
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
+  }
+}
