@@ -1,0 +1,597 @@
+/*!
+ * x-article-to-kobo — article → EPUB/PDF converters.
+ *
+ * Pure browser code (no chrome.* APIs): consumed by the offscreen document and
+ * by test/article-fixture.html. Expects globals: JSZip (EPUB), pdfMake (PDF).
+ */
+(function () {
+  "use strict";
+
+  const XC = (globalThis.XCONVERT = globalThis.XCONVERT || {});
+
+  const MAX_IMG_WIDTH_PT = 460;
+  const MAX_IMG_HEIGHT_PT = 600;
+
+  // ---- filenames -------------------------------------------------------------
+
+  XC.safeFilename = function safeFilename(article, ext) {
+    const base = String(article.title || "x-article")
+      .replace(/[\\/:*?"<>|]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80)
+      .replace(/[^\p{L}\p{N} ._-]/gu, "")
+      .replace(/\s+/g, "-")
+      .replace(/^-+|-+$/g, "") || "x-article";
+    const d = article.publishedAt ? new Date(article.publishedAt) : new Date();
+    const stamp = isNaN(d)
+      ? new Date().toISOString().slice(0, 10)
+      : d.toISOString().slice(0, 10);
+    return `${base}-${stamp.replace(/-/g, "")}.${ext}`;
+  };
+
+  // ---- images ---------------------------------------------------------------
+
+  function extFromMime(mime, url) {
+    const m = String(mime || "").toLowerCase();
+    if (m === "image/png") return "png";
+    if (m === "image/gif") return "gif";
+    if (m === "image/webp") return "webp";
+    if (m === "image/svg+xml") return "svg";
+    if (m === "image/jpeg" || m === "image/jpg") return "jpg";
+    const tail = /\.(png|gif|webp|jpe?g|svg)(?:\?|$)/i.exec(String(url));
+    return tail ? tail[1].toLowerCase().replace("jpeg", "jpg") : "jpg";
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result);
+      fr.onerror = () => rej(fr.error);
+      fr.readAsDataURL(blob);
+    });
+  }
+
+  function imageDims(dataUrl) {
+    return new Promise((res) => {
+      const img = new Image();
+      img.onload = () => res({ w: img.naturalWidth, h: img.naturalHeight });
+      img.onerror = () => res({ w: 0, h: 0 });
+      img.src = dataUrl;
+    });
+  }
+
+  // Fetch every distinct image URL once. Returns Map<url, fetched>.
+  async function fetchImages(article) {
+    const urls = new Set();
+    if (article.coverUrl) urls.add(article.coverUrl);
+    for (const seg of article.segments) {
+      if (seg.type === "image" && seg.src) urls.add(seg.src);
+    }
+    const map = new Map();
+    await Promise.all(
+      [...urls].map(async (url) => {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const dataUrl = await blobToDataUrl(blob);
+          const dims = await imageDims(dataUrl);
+          map.set(url, {
+            blob,
+            dataUrl,
+            mime: blob.type || "image/jpeg",
+            ext: extFromMime(blob.type, url),
+            dims,
+          });
+        } catch (_) {
+          map.set(url, null); // image fetch failure must not kill the export
+        }
+      })
+    );
+    return map;
+  }
+
+  // ---- shared helpers --------------------------------------------------------
+
+  const esc = (s) =>
+    String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+
+  // Sanitized inline HTML -> XHTML-safe (close <br> etc.).
+  function xhtmlInline(html) {
+    return String(html || "")
+      .replace(/<br>/g, "<br/>")
+      .replace(/<br\s*\/>/g, "<br/>");
+  }
+
+  function bylineText(article) {
+    const b = article.byline;
+    if (!b) return "";
+    return b.handle ? `${b.name} (${b.handle})` : b.name;
+  }
+
+  // ---- EPUB ------------------------------------------------------------------
+
+  const EPUB_CSS = `
+body { font-family: Georgia, "Times New Roman", serif; margin: 1em; line-height: 1.55; color: #111; }
+h1.title { font-size: 1.5em; margin-bottom: 0.2em; }
+p.byline { color: #555; font-size: 0.9em; margin-top: 0; }
+p.source { font-size: 0.8em; }
+p.source a { color: #1d9bf0; }
+h1,h2,h3,h4,h5,h6 { font-family: Helvetica, Arial, sans-serif; line-height: 1.25; }
+p { margin: 0 0 0.9em 0; }
+blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid #1d9bf0; color: #333; background: #f7f9f9; }
+pre { background: #f5f8fa; border: 1px solid #e1e8ed; padding: 0.7em; font-family: "Courier New", monospace; font-size: 0.85em; white-space: pre-wrap; word-wrap: break-word; }
+code { font-family: "Courier New", monospace; font-size: 0.9em; background: #eef1f3; padding: 0 0.2em; }
+pre code { background: none; padding: 0; }
+figure { margin: 1em 0; text-align: center; }
+figure img { max-width: 100%; height: auto; }
+figcaption { font-size: 0.8em; color: #666; margin-top: 0.3em; }
+div.math { font-style: italic; color: #333; margin: 0.8em 0; padding: 0.5em; background: #f7f9f9; }
+div.math.display { text-align: center; }
+hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
+`;
+
+  function segmentsToXhtml(article, images) {
+    const parts = [];
+    const imgIds = new Map(); // url -> item id/href
+
+    if (article.coverUrl && images.get(article.coverUrl)) {
+      imgIds.set(article.coverUrl, `images/cover.${images.get(article.coverUrl).ext}`);
+      parts.push(
+        `<figure><img src="images/cover.${images.get(article.coverUrl).ext}" alt="cover"/></figure>`
+      );
+    }
+
+    let imgN = 0;
+    for (const seg of article.segments) {
+      switch (seg.type) {
+        case "heading": {
+          const lvl = Math.min(6, Math.max(1, seg.level || 2));
+          parts.push(`<h${lvl}>${xhtmlInline(seg.html)}</h${lvl}>`);
+          break;
+        }
+        case "text":
+          parts.push(`<p>${xhtmlInline(seg.html)}</p>`);
+          break;
+        case "list": {
+          const tag = seg.ordered ? "ol" : "ul";
+          const items = seg.items
+            .map((i) => `<li>${xhtmlInline(i)}</li>`)
+            .join("");
+          parts.push(`<${tag}>${items}</${tag}>`);
+          break;
+        }
+        case "quote":
+          parts.push(`<blockquote><p>${xhtmlInline(seg.html)}</p></blockquote>`);
+          break;
+        case "code":
+          parts.push(
+            `<pre><code${seg.language ? ` class="language-${esc(seg.language)}"` : ""}>${esc(seg.text)}</code></pre>`
+          );
+          break;
+        case "math":
+          parts.push(
+            `<div class="math ${seg.display === "block" ? "display" : ""}">${esc(seg.tex)}</div>`
+          );
+          break;
+        case "image": {
+          const fetched = images.get(seg.src);
+          if (!fetched) break; // skip unfetchable images
+          imgN += 1;
+          const href = `images/img${imgN}.${fetched.ext}`;
+          imgIds.set(seg.src, href);
+          const alt = seg.alt ? `<figcaption>${esc(seg.alt)}</figcaption>` : "";
+          parts.push(
+            `<figure><img src="${href}" alt="${esc(seg.alt || "image")}"/>${alt}</figure>`
+          );
+          break;
+        }
+        case "separator":
+          parts.push("<hr/>");
+          break;
+        default:
+          break;
+      }
+    }
+    return { body: parts.join("\n"), imgIds };
+  }
+
+  function mimeFromExt(ext) {
+    switch (ext) {
+      case "png": return "image/png";
+      case "gif": return "image/gif";
+      case "webp": return "image/webp";
+      case "svg": return "image/svg+xml";
+      default: return "image/jpeg";
+    }
+  }
+
+  XC.buildEpub = async function buildEpub(article) {
+    const images = await fetchImages(article);
+    const { body, imgIds } = segmentsToXhtml(article, images);
+    const byline = bylineText(article);
+    const modified = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    const uid = `urn:x-article-to-kobo:${Date.now()}`;
+
+    const manifestImgs = [...imgIds.entries()]
+      .map(([url, href]) => {
+        const id = href === "images/cover." + images.get(url).ext
+          ? "cover-img"
+          : href.replace(/^images\/|\..+$/g, "");
+        const coverProp =
+          url === article.coverUrl ? ' properties="cover-image"' : "";
+        return `<item id="${id}" href="${href}" media-type="${mimeFromExt(images.get(url).ext)}"${coverProp}/>`;
+      })
+      .join("\n    ");
+
+    const opf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">${esc(article.url || uid)}</dc:identifier>
+    <dc:title>${esc(article.title)}</dc:title>
+    ${byline ? `<dc:creator>${esc(byline)}</dc:creator>` : ""}
+    <dc:language>en</dc:language>
+    <dc:source>${esc(article.url || "")}</dc:source>
+    <meta property="dcterms:modified">${modified}</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>
+    ${manifestImgs}
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="content"/>
+  </spine>
+</package>`;
+
+    const contentXhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head>
+  <title>${esc(article.title)}</title>
+  <link rel="stylesheet" type="text/css" href="style.css"/>
+</head>
+<body>
+  <h1 class="title">${esc(article.title)}</h1>
+  ${byline ? `<p class="byline">${esc(byline)}${article.publishedAt ? ` · ${esc(article.publishedAt.slice(0, 10))}` : ""}</p>` : ""}
+  <p class="source"><a href="${esc(article.url || "")}">${esc(article.url || "")}</a></p>
+  <hr/>
+${body}
+</body>
+</html>`;
+
+    const navXhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>${esc(article.title)}</title></head>
+<body><nav epub:type="toc"><ol><li><a href="content.xhtml">${esc(article.title)}</a></li></ol></nav></body>
+</html>`;
+
+    const ncx = `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="${esc(article.url || uid)}"/></head>
+  <docTitle><text>${esc(article.title)}</text></docTitle>
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>${esc(article.title)}</text></navLabel><content src="content.xhtml"/></navPoint></navMap>
+</ncx>`;
+
+    const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`;
+
+    const zip = new JSZip();
+    zip.file("mimetype", "application/epub+zip", { compression: "STORE" });
+    zip.file("META-INF/container.xml", containerXml);
+    zip.file("OEBPS/content.opf", opf);
+    zip.file("OEBPS/style.css", EPUB_CSS);
+    zip.file("OEBPS/content.xhtml", contentXhtml);
+    zip.file("OEBPS/nav.xhtml", navXhtml);
+    zip.file("OEBPS/toc.ncx", ncx);
+
+    for (const [url, href] of imgIds) {
+      const fetched = images.get(url);
+      if (fetched) {
+        zip.file(`OEBPS/${href}`, await fetched.blob.arrayBuffer(), {
+          binary: true,
+        });
+      }
+    }
+
+    const blob = await zip.generateAsync({
+      type: "blob",
+      mimeType: "application/epub+zip",
+      compression: "DEFLATE",
+    });
+    return { blob, fetchedImages: [...imgIds.keys()].length };
+  };
+
+  // ---- PDF (pdfmake) ---------------------------------------------------------
+
+  // Walk sanitized inline HTML and emit pdfmake inline text objects.
+  function htmlToRuns(html, base) {
+    const doc = new DOMParser().parseFromString(
+      `<div>${html || ""}</div>`,
+      "text/html"
+    );
+    const runs = [];
+
+    function push(node, style) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.nodeValue) runs.push(Object.assign({ text: node.nodeValue }, style));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName.toUpperCase();
+      const s = Object.assign({}, style);
+      switch (tag) {
+        case "STRONG": s.bold = true; break;
+        case "EM": s.italics = true; break;
+        case "U": s.decoration = "underline"; break;
+        case "S": s.decoration = "lineThrough"; break;
+        case "CODE": s.background = "#eef1f3"; s.fontSize = (base.fontSize || 11) * 0.88; break;
+        case "MARK": s.background = "#fff3b0"; break;
+        case "SUP": s.fontFeatures = ["sups"]; s.fontSize = (base.fontSize || 11) * 0.8; break;
+        case "SUB": s.fontFeatures = ["subs"]; s.fontSize = (base.fontSize || 11) * 0.8; break;
+        case "BR": runs.push({ text: "\n" }); return;
+        case "A": {
+          const href = node.getAttribute("href") || "";
+          s.link = href;
+          s.color = "#1d9bf0";
+          s.decoration = "underline";
+          break;
+        }
+        default: break;
+      }
+      for (const child of node.childNodes) push(child, s);
+    }
+
+    for (const child of doc.body.firstChild
+      ? doc.body.firstChild.childNodes
+      : []) {
+      push(child, base);
+    }
+    if (!runs.length) runs.push({ text: " " });
+    return runs;
+  }
+
+  const NO_BORDER = {
+    hLineWidth: () => 0,
+    vLineWidth: () => 0,
+    paddingLeft: () => 8,
+    paddingRight: () => 8,
+    paddingTop: () => 6,
+    paddingBottom: () => 6,
+  };
+
+  const QUOTE_LAYOUT = {
+    hLineWidth: () => 0,
+    vLineWidth: (i) => (i === 0 ? 3 : 0),
+    vLineColor: () => "#1d9bf0",
+    paddingLeft: () => 10,
+    paddingRight: () => 8,
+    paddingTop: () => 5,
+    paddingBottom: () => 5,
+  };
+
+  const BODY = { fontSize: 11, lineHeight: 1.45 };
+
+  function segmentsToPdfContent(article, images) {
+    const content = [];
+
+    const pushCover = () => {
+      const c = article.coverUrl && images.get(article.coverUrl);
+      if (!c) return;
+      const { w, h } = c.dims;
+      const scale = w > MAX_IMG_WIDTH_PT ? MAX_IMG_WIDTH_PT / w : 1;
+      content.push({
+        image: c.dataUrl,
+        width: w * scale,
+        height: h * scale,
+        alignment: "center",
+        margin: [0, 0, 0, 14],
+      });
+    };
+    pushCover();
+
+    for (const seg of article.segments) {
+      switch (seg.type) {
+        case "heading": {
+          const sizes = { 1: 20, 2: 17, 3: 14.5, 4: 13, 5: 12, 6: 11.5 };
+          content.push({
+            text: htmlToRuns(seg.html, { fontSize: sizes[seg.level] || 14, bold: true }),
+            margin: [0, 14, 0, 6],
+          });
+          break;
+        }
+        case "text":
+          content.push({ text: htmlToRuns(seg.html, BODY), margin: [0, 0, 0, 9] });
+          break;
+        case "list": {
+          const items = seg.items.map((i) => htmlToRuns(i, BODY));
+          content.push(
+            seg.ordered
+              ? { ol: items, margin: [0, 0, 0, 9] }
+              : { ul: items, margin: [0, 0, 0, 9] }
+          );
+          break;
+        }
+        case "quote":
+          content.push({
+            table: {
+              widths: ["*"],
+              body: [[{ text: htmlToRuns(seg.html, BODY) }]],
+            },
+            layout: QUOTE_LAYOUT,
+            margin: [0, 0, 0, 10],
+          });
+          break;
+        case "code":
+          content.push({
+            table: {
+              widths: ["*"],
+              body: [[{
+                text: [
+                  ...(seg.language
+                    ? [{ text: seg.language + "\n", color: "#657786", fontSize: 8 }]
+                    : []),
+                  { text: seg.text, fontSize: 9, preserveLeadingSpaces: true },
+                ],
+                fillColor: "#f5f8fa",
+              }]],
+            },
+            layout: NO_BORDER,
+            margin: [0, 0, 0, 10],
+          });
+          break;
+        case "math":
+          content.push({
+            table: {
+              widths: ["*"],
+              body: [[{
+                text: seg.tex,
+                italics: true,
+                fontSize: 10,
+                color: "#333",
+                alignment: seg.display === "block" ? "center" : "left",
+                fillColor: "#f7f9f9",
+              }]],
+            },
+            layout: NO_BORDER,
+            margin: [0, 0, 0, 10],
+          });
+          break;
+        case "image": {
+          const fetched = images.get(seg.src);
+          if (!fetched || !fetched.dims.w) {
+            content.push({
+              text: `[image: ${seg.src}]`,
+              color: "#999",
+              fontSize: 9,
+              margin: [0, 0, 0, 9],
+            });
+            break;
+          }
+          const { w, h } = fetched.dims;
+          const scale = Math.min(
+            1,
+            MAX_IMG_WIDTH_PT / w,
+            MAX_IMG_HEIGHT_PT / h
+          );
+          content.push({
+            image: fetched.dataUrl,
+            width: w * scale,
+            height: h * scale,
+            alignment: "center",
+            margin: [0, 0, 0, seg.alt ? 2 : 10],
+          });
+          if (seg.alt) {
+            content.push({
+              text: seg.alt,
+              fontSize: 9,
+              color: "#666",
+              alignment: "center",
+              margin: [0, 0, 0, 10],
+            });
+          }
+          break;
+        }
+        case "separator":
+          content.push({
+            canvas: [{ type: "line", x1: 0, y1: 0, x2: 515, y2: 0, lineColor: "#e1e8ed" }],
+            margin: [0, 4, 0, 12],
+          });
+          break;
+        default:
+          break;
+      }
+    }
+    return content;
+  }
+
+  XC.buildPdf = async function buildPdf(article) {
+    const images = await fetchImages(article);
+    const byline = bylineText(article);
+    const header = [
+      { text: article.title || "X Article", fontSize: 22, bold: true, margin: [0, 0, 0, 6] },
+      ...(byline
+        ? [{
+            text: `by ${byline}${article.publishedAt ? ` · ${article.publishedAt.slice(0, 10)}` : ""}`,
+            color: "#536471",
+            fontSize: 11,
+            margin: [0, 0, 0, 3],
+          }]
+        : []),
+      ...(article.url
+        ? [{ text: article.url, link: article.url, color: "#1d9bf0", fontSize: 9 }]
+        : []),
+      {
+        canvas: [{ type: "line", x1: 0, y1: 0, x2: 515, y2: 0, lineColor: "#e1e8ed" }],
+        margin: [0, 8, 0, 16],
+      },
+    ];
+
+    const docDefinition = {
+      pageSize: "A4",
+      pageMargins: [40, 48, 40, 48],
+      info: {
+        title: article.title,
+        author: byline || undefined,
+        subject: article.url,
+      },
+      footer: (current, total) => ({
+        text: `${current} / ${total}`,
+        alignment: "center",
+        fontSize: 8,
+        color: "#999",
+        margin: [0, 8, 0, 0],
+      }),
+      content: [...header, ...segmentsToPdfContent(article, images)],
+    };
+
+    const blob = await new Promise((res, rej) => {
+      try {
+        pdfMake.createPdf(docDefinition).getBlob((b) => res(b));
+      } catch (e) {
+        rej(e);
+      }
+    });
+    return {
+      blob,
+      fetchedImages: [...images.values()].filter(Boolean).length,
+    };
+  };
+
+  // ---- entry point -----------------------------------------------------------
+
+  XC.convert = async function convert(article, format) {
+    let result, ext, mime;
+    if (format === "epub") {
+      result = await XC.buildEpub(article);
+      ext = "epub";
+      mime = "application/epub+zip";
+    } else if (format === "pdf") {
+      result = await XC.buildPdf(article);
+      ext = "pdf";
+      mime = "application/pdf";
+    } else {
+      throw new Error(`unknown format: ${format}`);
+    }
+    const filename = XC.safeFilename(article, ext);
+    const base64 = (await blobToDataUrl(result.blob)).split(",")[1] || "";
+    return {
+      blob: result.blob,
+      filename,
+      mime,
+      base64,
+      fetchedImages: result.fetchedImages,
+    };
+  };
+})();
