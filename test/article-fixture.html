@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>x-article-to-kobo extraction fixture</title>
+<style>
+  body { font-family: sans-serif; max-width: 700px; margin: 24px auto; padding: 0 16px; }
+  #harness { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #ccc; padding: 8px 0; }
+  #harness button { margin-right: 6px; padding: 6px 12px; }
+  #out { font-size: 11px; white-space: pre-wrap; max-height: 200px; overflow: auto; background: #f6f6f6; padding: 8px; }
+  [data-testid] { outline: none; }
+  .katex { font-style: italic; }
+</style>
+</head>
+<body>
+
+<div id="harness">
+  <button id="detect">1. Detect</button>
+  <button id="extract">2. Extract</button>
+  <button id="epub">3. EPUB ↓</button>
+  <button id="pdf">4. PDF ↓</button>
+  <pre id="out">ready</pre>
+</div>
+
+<!-- Fake X article page -->
+<article>
+  <div data-testid="User-Name"><div>Jane Doe</div><div>@janedoe</div></div>
+  <time datetime="2026-12-01T10:00:00.000Z"></time>
+  <div data-testid="article-cover-image"><img src="cover.png" alt="cover"></div>
+
+  <div data-testid="twitterArticleReadView">
+    <h1 data-block="true">A Fixture Article About Testing</h1>
+
+    <div data-block="true"><span>This is the <strong>first</strong> paragraph with <em>emphasis</em> and <code>inline code</code> plus a <a href="https://example.com/post">link out</a>.</span></div>
+
+    <h2 data-block="true">Section One</h2>
+
+    <div data-block="true"><span>Second paragraph with <u>underline</u>, <s>strikethrough</s>, <mark>highlight</mark>, E=mc<sup>2</sup> and H<sub>2</sub>O.</span></div>
+
+    <ul>
+      <li data-block="true"><span>First <strong>bullet</strong></span></li>
+      <li data-block="true"><span>Second bullet</span></li>
+    </ul>
+
+    <ol>
+      <li data-block="true"><span>Step one</span></li>
+      <li data-block="true"><span>Step two</span></li>
+    </ol>
+
+    <blockquote data-block="true"><span>To be or not to be — <em>a quoted line</em>.</span></blockquote>
+
+    <div data-testid="markdown-code-block">
+      <span>python</span>
+      <pre>def hello(name):
+    return f"hi {name}"</pre>
+    </div>
+
+    <div data-block="true"><span>Inline math appears here:</span> <span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">e^{i\pi} + 1 = 0</annotation></semantics></math></span></span></div>
+
+    <div data-testid="tweetPhoto"><img src="photo.png" alt="A tiny test image"></div>
+
+    <div data-block="true"><span>Final paragraph after the image.</span></div>
+  </div>
+</article>
+
+<script src="../src/content/namespace.js"></script>
+<script src="../src/content/sanitize.js"></script>
+<script src="../src/content/detector.js"></script>
+<script src="../src/content/extractor.js"></script>
+<script src="../vendor/jszip.min.js"></script>
+<script src="../vendor/pdfmake.min.js"></script>
+<script src="../vendor/vfs_fonts.js"></script>
+<script src="../src/shared/convert.js"></script>
+<script>
+let article = null;
+const out = document.getElementById("out");
+const say = (o) => { out.textContent = typeof o === "string" ? o : JSON.stringify(o, null, 1).slice(0, 6000); };
+
+document.getElementById("detect").onclick = () => {
+  const d = XATK.detect();
+  say({ mode: d.mode, title: d.title });
+};
+
+document.getElementById("extract").onclick = async () => {
+  const d = XATK.detect();
+  const segments = await XATK.extractComplete(d);
+  article = {
+    title: d.title,
+    url: "https://x.com/janedoe/article/1234567890",
+    byline: XATK.getByline(d.container) || XATK.getByline(null),
+    publishedAt: XATK.getPublishedAt(d.container),
+    coverUrl: XATK.getCoverImage(d.container),
+    segments,
+  };
+  say({ title: article.title, byline: article.byline, coverUrl: !!article.coverUrl, publishedAt: article.publishedAt, segmentTypes: segments.map(s => s.type), segments });
+};
+
+async function run(format) {
+  if (!article) { say("run Extract first"); return; }
+  try {
+    const r = await XCONVERT.convert(article, format);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(r.blob);
+    a.download = r.filename;
+    a.click();
+    say({ filename: r.filename, bytes: r.blob.size, images: r.fetchedImages });
+  } catch (e) {
+    say("FAIL: " + (e && e.stack || e));
+  }
+}
+document.getElementById("epub").onclick = () => run("epub");
+document.getElementById("pdf").onclick = () => run("pdf");
+</script>
+</body>
+</html>
