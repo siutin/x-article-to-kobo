@@ -8,11 +8,17 @@
   #status { color: #536471; font-size: 12px; margin: 0 0 10px; }
   #title { font-size: 13px; font-weight: 600; margin: 0 0 2px; display: none; }
   #byline { font-size: 12px; color: #536471; margin: 0 0 10px; display: none; }
-  .row { display: flex; gap: 8px; }
+  .row { display: flex; gap: 8px; margin-bottom: 8px; }
   button { flex: 1; padding: 8px 0; font-size: 13px; font-weight: 600; border: none; border-radius: 6px; cursor: pointer; }
   button:disabled { opacity: 0.45; cursor: default; }
-  #epub { background: #1d9bf0; color: #fff; }
-  #pdf { background: #0f1419; color: #fff; }
+  .fmt { background: #e1e8ed; color: #0f1419; }
+  .fmt.sel { background: #0f1419; color: #fff; }
+  #download { background: #1d9bf0; color: #fff; }
+  #todrive { background: #17bf63; color: #fff; }
+  #prog { display: none; height: 6px; background: #e1e8ed; border-radius: 3px; margin-top: 10px; overflow: hidden; }
+  #progbar { height: 100%; width: 0; background: #1d9bf0; border-radius: 3px; transition: width .2s ease; }
+  #progbar.ind { width: 40%; animation: slide 1.1s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
   #result { font-size: 12px; margin-top: 10px; display: none; }
   #result.ok { color: #0f8a3c; display: block; }
   #result.err { color: #c01f1f; display: block; }
@@ -26,9 +32,14 @@
 <p id="title"></p>
 <p id="byline"></p>
 <div class="row">
-  <button id="epub" disabled>EPUB</button>
-  <button id="pdf" disabled>PDF</button>
+  <button class="fmt sel" id="fmt-epub" type="button">EPUB</button>
+  <button class="fmt" id="fmt-pdf" type="button">PDF</button>
 </div>
+<div class="row">
+  <button id="download" disabled>Download</button>
+  <button id="todrive" disabled>To Drive</button>
+</div>
+<div id="prog"><div id="progbar"></div></div>
 <p id="result"></p>
 <p id="drive"></p>
 <script src="popup.js"></script>

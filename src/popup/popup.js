@@ -1,7 +1,8 @@
 /*!
  * x-article-to-kobo — popup.
  * Probes the active tab, extracts the article, and asks the service worker to
- * convert (download + optional Drive upload).
+ * convert — delivered either as a local download or a Drive upload
+ * (XATK_PROGRESS messages drive the progress bar).
  */
 (function () {
   "use strict";
@@ -9,14 +10,50 @@
   const $ = (id) => document.getElementById(id);
   const els = {
     status: $("status"), title: $("title"), byline: $("byline"),
-    epub: $("epub"), pdf: $("pdf"), result: $("result"), drive: $("drive"),
+    download: $("download"), todrive: $("todrive"), result: $("result"),
+    drive: $("drive"), prog: $("prog"), progbar: $("progbar"),
+    fmtEpub: $("fmt-epub"), fmtPdf: $("fmt-pdf"),
   };
 
   let probe = null;
+  let driveOn = false;
+  let format = "epub";
+
+  function setFormat(f) {
+    format = f;
+    els.fmtEpub.classList.toggle("sel", f === "epub");
+    els.fmtPdf.classList.toggle("sel", f === "pdf");
+  }
+  els.fmtEpub.onclick = () => setFormat("epub");
+  els.fmtPdf.onclick = () => setFormat("pdf");
+
+  function showProgress(label, pct) {
+    els.prog.style.display = "block";
+    if (label) els.status.textContent = label;
+    if (pct == null) {
+      els.progbar.classList.add("ind");
+      els.progbar.style.width = "";
+    } else {
+      els.progbar.classList.remove("ind");
+      els.progbar.style.width = pct + "%";
+    }
+  }
+
+  function hideProgress() {
+    els.prog.style.display = "none";
+    els.progbar.classList.remove("ind");
+    els.progbar.style.width = "0";
+  }
+
+  chrome.runtime.onMessage.addListener((m) => {
+    if (m && m.type === "XATK_PROGRESS" && m.stage === "upload") {
+      showProgress(`Uploading to Drive… ${m.pct}%`, m.pct);
+    }
+  });
 
   function setBusy(busy, label) {
-    els.epub.disabled = busy || !probe || probe.mode !== "article";
-    els.pdf.disabled = els.epub.disabled;
+    els.download.disabled = busy || !probe || probe.mode !== "article";
+    els.todrive.disabled = busy || !probe || probe.mode !== "article";
     if (label) els.status.textContent = label;
   }
 
@@ -33,6 +70,7 @@
   async function refreshDriveStatus() {
     try {
       const s = await chrome.runtime.sendMessage({ type: "XATK_DRIVE_STATUS" });
+      driveOn = !!(s && s.enabled);
       if (s && s.enabled) {
         els.drive.innerHTML = `Drive: on → <b>${s.folderPath}</b>`;
       } else if (s && s.oauthConfigured) {
@@ -48,6 +86,7 @@
   }
 
   async function init() {
+    setFormat("epub");
     const tab = await activeTab();
     if (!tab || !/^https?:\/\/(www\.)?(x|twitter)\.com\//.test(tab.url || "")) {
       els.status.textContent = "Open an X article page to export.";
@@ -81,40 +120,58 @@
       els.byline.textContent = `${res.byline.name} ${res.byline.handle}`;
       els.byline.style.display = "block";
     }
-    setBusy(false);
     refreshDriveStatus();
+    setBusy(false);
   }
 
-  async function run(format) {
+  async function run(deliver) {
     const tab = await activeTab();
     if (!tab) return;
-    setBusy(true, "Extracting article…");
+    if (deliver === "drive" && !driveOn) {
+      showResult("Drive not connected — connect it in options.", false);
+      chrome.runtime.openOptionsPage();
+      return;
+    }
+    setBusy(true);
     els.result.style.display = "none";
+    showProgress("Extracting article…");
 
     let extract;
     try {
       extract = await chrome.tabs.sendMessage(tab.id, { type: "XATK_EXTRACT" });
     } catch (err) {
       setBusy(false);
+      hideProgress();
       showResult(`Extraction failed: ${err.message || err}`, false);
       return;
     }
     if (!extract || !extract.ok) {
       setBusy(false);
+      hideProgress();
       showResult(`Extraction failed: ${(extract && extract.error) || "unknown"}`, false);
       return;
     }
 
-    els.status.textContent = `Converting to ${format.toUpperCase()}…`;
+    showProgress(`Converting to ${format.toUpperCase()}…`);
     const conv = await chrome.runtime.sendMessage({
       type: "XATK_CONVERT",
       format,
+      deliver,
       article: extract.article,
     });
     setBusy(false, "Article detected");
+    hideProgress();
 
     if (!conv || !conv.ok) {
       showResult(`Conversion failed: ${(conv && conv.error) || "unknown"}`, false);
+      return;
+    }
+    if (deliver === "drive") {
+      if (conv.uploaded) {
+        showResult(`${conv.filename} — uploaded to Drive ✓`, true);
+      } else {
+        showResult(`Drive upload failed: ${conv.uploadError || "?"}`, false);
+      }
       return;
     }
     const parts = [];
@@ -124,8 +181,8 @@
     showResult(`${conv.filename} — ${parts.join(", ")}`, conv.downloaded && !conv.uploadError);
   }
 
-  els.epub.onclick = () => run("epub");
-  els.pdf.onclick = () => run("pdf");
+  els.download.onclick = () => run("download");
+  els.todrive.onclick = () => run("drive");
 
   init();
 })();

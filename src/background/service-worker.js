@@ -114,38 +114,79 @@ async function ensureFolderPath(token, path) {
   return parentId;
 }
 
+function reportProgress(stage, pct) {
+  chrome.runtime
+    .sendMessage({ type: "XATK_PROGRESS", stage, pct })
+    .catch(() => {});
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+// Resumable upload (chunks of 256 KiB, the protocol's required multiple) so
+// the popup can show real upload progress.
 async function uploadToDrive(fileBase64, filename, mime, folderPath) {
   const token = await getToken(false);
   if (!token) throw new Error("not-connected");
   const parentId = await ensureFolderPath(token, folderPath);
+  const bytes = b64ToBytes(fileBase64);
 
-  const boundary = `xpdf_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const metadata = { name: filename, parents: [parentId] };
-  const body =
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify(metadata)}\r\n` +
-    `--${boundary}\r\n` +
-    `Content-Type: ${mime}\r\n` +
-    `Content-Transfer-Encoding: base64\r\n\r\n` +
-    `${fileBase64}\r\n` +
-    `--${boundary}--`;
-
-  const data = await driveApi(
-    token,
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
+  const init = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
     {
       method: "POST",
-      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": mime,
+        "X-Upload-Content-Length": String(bytes.length),
+      },
+      body: JSON.stringify({ name: filename, parents: [parentId] }),
     }
   );
-  return data;
+  if (!init.ok) {
+    const body = await init.text().catch(() => "");
+    throw new Error(`Drive API ${init.status}: ${body.slice(0, 200)}`);
+  }
+  const session = init.headers.get("Location");
+  if (!session) throw new Error("Drive API: no resumable session URI");
+
+  const CHUNK = 262144; // resumable protocol requires 256 KiB multiples
+  let start = 0;
+  while (start < bytes.length) {
+    const end = Math.min(start + CHUNK, bytes.length);
+    const res = await fetch(session, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Range": `bytes ${start}-${end - 1}/${bytes.length}`,
+      },
+      body: bytes.subarray(start, end),
+    });
+    if (res.status === 308) {
+      // Resume Incomplete — server tells us how much it stored.
+      const range = res.headers.get("Range"); // "bytes=0-N"
+      start = range ? parseInt(range.split("-")[1], 10) + 1 : end;
+      reportProgress("upload", Math.round((start / bytes.length) * 100));
+      continue;
+    }
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+    }
+    reportProgress("upload", 100);
+    return res.json();
+  }
 }
 
 // ---- messages ---------------------------------------------------------------
 
 async function handleConvert(message) {
+  const deliver = message.deliver || "download"; // 'download' | 'drive' | 'both'
   const result = await convertInOffscreen(message.article, message.format);
   if (!result || !result.ok) {
     return { ok: false, error: result ? result.error : "conversion failed" };
@@ -160,30 +201,39 @@ async function handleConvert(message) {
 
   // Local copy via chrome.downloads — reliable from the service worker; a
   // data: URL avoids needing a blob URL (unavailable in SW contexts).
-  try {
-    await chrome.downloads.download({
-      url: `data:${result.mime};base64,${result.base64}`,
-      filename: result.filename,
-      saveAs: false,
-    });
-    out.downloaded = true;
-  } catch (err) {
-    out.downloadError = String(err && err.message ? err.message : err);
+  if (deliver === "download" || deliver === "both") {
+    try {
+      await chrome.downloads.download({
+        url: `data:${result.mime};base64,${result.base64}`,
+        filename: result.filename,
+        saveAs: false,
+      });
+      out.downloaded = true;
+    } catch (err) {
+      out.downloadError = String(err && err.message ? err.message : err);
+    }
   }
 
-  const settings = await getSettings();
-  if (settings.driveEnabled && oauthConfigured()) {
-    try {
-      const file = await uploadToDrive(
-        result.base64,
-        result.filename,
-        result.mime,
-        settings.driveFolderPath
-      );
-      out.uploaded = true;
-      out.driveFile = file;
-    } catch (err) {
-      out.uploadError = String(err && err.message ? err.message : err);
+  if (deliver === "drive" || deliver === "both") {
+    const settings = await getSettings();
+    if (!settings.driveEnabled) {
+      out.uploadError = "drive-not-connected";
+    } else if (!oauthConfigured()) {
+      out.uploadError = "oauth-not-configured";
+    } else {
+      try {
+        reportProgress("upload", 0);
+        const file = await uploadToDrive(
+          result.base64,
+          result.filename,
+          result.mime,
+          settings.driveFolderPath
+        );
+        out.uploaded = true;
+        out.driveFile = file;
+      } catch (err) {
+        out.uploadError = String(err && err.message ? err.message : err);
+      }
     }
   }
   return out;
