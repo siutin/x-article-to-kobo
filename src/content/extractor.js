@@ -277,6 +277,7 @@
       if (tag === "IMG") {
         seen.add(el);
         const src = el.src || el.getAttribute("src") || "";
+        if (!src) continue; // broken/absent media — never emit a srcless image
         const parentLink = el.closest("a");
         const linkSrc =
           parentLink && /pbs\.twimg\.com\/media\//.test(parentLink.href || "")

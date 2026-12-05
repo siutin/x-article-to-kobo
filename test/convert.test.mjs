@@ -3,7 +3,8 @@
  *
  * qa-fixes-001: runs the real src/shared/convert.js against the vendored
  * JSZip/pdfmake builds, with small stubs for the browser-only primitives
- * convert.js touches (fetch, FileReader, Image). The Image stub sniffs
+ * convert.js touches (fetch, FileReader, Image, and — for PDF text segments —
+ * DOMParser/Node via jsdom). The Image stub sniffs
  * PNG/JPEG/GIF headers, so an undecodable image reports w = 0 exactly like a
  * failed decode in the browser (imageDims -> { w: 0, h: 0 }).
  *
@@ -17,6 +18,11 @@
  *      document renders without the cover image.
  *   3. Regressions: cover-only / inline-only / no-image articles keep their
  *      previous structure.
+ * workstream B (edge-case audit):
+ *   4. Missing/failed media: a body image whose fetch 404s is skipped by the
+ *      EPUB (no dangling <img>, no manifest entry) and replaced by a
+ *      placeholder in the PDF; an image (cover or inline) that downloads but
+ *      does not decode is dropped from the EPUB too, mirroring the PDF guard.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -94,6 +100,18 @@ globalThis.Image = class Image {
     }, 0);
   }
 };
+
+// htmlToRuns (PDF text/heading/quote/list segments) parses inline HTML with
+// DOMParser and walks it with Node.* — jsdom supplies both.
+if (!globalThis.DOMParser) {
+  const { JSDOM } = require_("jsdom");
+  globalThis.Node = new JSDOM("").window.Node;
+  globalThis.DOMParser = class DOMParser {
+    parseFromString(html) {
+      return new JSDOM(String(html)).window.document;
+    }
+  };
+}
 
 const FIXTURES = {
   "cover.png": { mime: "image/png", bytes: readFileSync(path.join(here, "cover.png")) },
@@ -223,6 +241,66 @@ function check(name, cond) {
   check("epub no-image: no image entries", !Object.keys(zip.files).some((n) => n.startsWith("OEBPS/images/")));
   await XCONVERT.buildPdf(a);
   check("pdf no-image: no image nodes", !(pdfContent || []).some((n) => n.image));
+}
+
+// ---- 4. Missing / failed media -------------------------------------------------
+
+{
+  // A body image whose fetch fails (404) must not break either export.
+  const a = article({
+    segments: [
+      { type: "text", html: "around" },
+      { type: "image", src: "missing.png", alt: "gone" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  check(
+    "epub media-404: no image entries",
+    !Object.keys(zip.files).some((n) => n.startsWith("OEBPS/images/"))
+  );
+  check("epub media-404: no dangling <img src>", imgSrcs(xhtml).length === 0);
+  check("epub media-404: text survives", xhtml.includes("<p>around</p>"));
+  await XCONVERT.buildPdf(a);
+  check(
+    "pdf media-404: placeholder text node",
+    (pdfContent || []).some((n) => n.text === "[image: missing.png]")
+  );
+}
+
+{
+  // A cover that fetches but does not decode is dead bytes — dropped from the
+  // EPUB as well (mirrors the pdf bad-cover guard): no packaged file, no
+  // manifest item, no <img> pointing at it.
+  const a = article({ coverUrl: "corrupt-cover.png" });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  check(
+    "epub bad-cover: no image entries",
+    !Object.keys(zip.files).some((n) => n.startsWith("OEBPS/images/"))
+  );
+  check("epub bad-cover: no cover-image property", !opf.includes("cover-image"));
+}
+
+{
+  // Same guard for an undecodable inline image: EPUB skips it, PDF falls back
+  // to its placeholder (dims.w = 0).
+  const a = article({
+    segments: [{ type: "image", src: "corrupt-cover.png", alt: "corrupt" }],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  check(
+    "epub bad-inline: image dropped",
+    !Object.keys(zip.files).some((n) => n.startsWith("OEBPS/images/"))
+  );
+  await XCONVERT.buildPdf(a);
+  check(
+    "pdf bad-inline: placeholder node",
+    (pdfContent || []).some((n) => n.text === "[image: corrupt-cover.png]")
+  );
 }
 
 if (failed) {

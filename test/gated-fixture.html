@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>My Gated Article | Jane Doe (@janedoe) on X</title>
+<!-- Canonical metas are server-rendered even on the logged-out view, so
+     metadata stays resolvable while the body is behind the login wall. -->
+<meta property="og:title" content="My Gated Article">
+<meta property="og:image" content="https://pbs.twimg.com/media/og_cover.jpg">
+<meta property="article:published_time" content="2026-11-05T12:00:00.000Z">
+<meta name="author" content="Jane Doe">
+<meta name="twitter:creator" content="@janedoe">
+</head>
+<body>
+
+<!-- Logged-out article page: the read view never renders. No
+     twitterArticleReadView / data-article-body-html / data-block hooks —
+     only the sign-up pitch. Detection must report mode "none" so the popup
+     shows an error instead of exporting a silent empty book. -->
+<div data-testid="primaryColumn">
+  <div class="login-cta">Sign up to read this article</div>
+  <p>Subscribe to keep reading.</p>
+</div>
+
+</body>
+</html>

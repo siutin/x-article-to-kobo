@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>x-article-to-kobo semantic-flavor fixture</title>
+</head>
+<body>
+
+<!-- New server-rendered article view: semantic HTML, no data-testid hooks.
+     Title h1 + byline column precede the body container; cover/avatar live in
+     the header, outside the body. -->
+<article>
+  <header>
+    <div class="col">
+      <h1>A Semantic Flavor Article</h1>
+      <div><div>April Doe</div><div>@aprildoe</div><div>3 Nov</div><div>14 min read</div></div>
+      <div data-testid="article-cover-image"><img src="https://pbs.twimg.com/media/cover_sem.jpg" alt="cover"></div>
+      <img class="avatar" src="https://pbs.twimg.com/profile_images/april.jpg" alt="avatar">
+    </div>
+    <time datetime="2026-11-03T09:00:00.000Z"></time>
+  </header>
+
+  <div data-article-body-html>
+    <p>Semantic <strong>opening</strong> paragraph.</p>
+
+    <p>Line one
+Line two</p>
+
+    <h3>Semantic Section</h3>
+
+    <ul>
+      <li>Bullet <em>one</em></li>
+      <li>Bullet two</li>
+    </ul>
+
+    <ol>
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+
+    <blockquote>A semantic quote</blockquote>
+
+    <pre><code class="language-js">const a = 1;</code></pre>
+
+    <figure>
+      <a href="https://pbs.twimg.com/media/body_img.jpg"><img src="https://pbs.twimg.com/media/body_img.jpg" alt=""></a>
+      <figcaption>Caption text</figcaption>
+    </figure>
+
+    <!-- Broken media: figure-wrapped img with no src must be dropped. -->
+    <figure><img></figure>
+
+    <!-- A media URL that extracts fine but may fail to fetch at convert time. -->
+    <figure><img src="https://pbs.twimg.com/media/failed_fetch.jpg" alt="will 404"></figure>
+
+    <p>After the broken figure.</p>
+
+    <!-- Non-media image (profile pic): UI chrome, not article content. -->
+    <img src="https://pbs.twimg.com/profile_images/other.jpg" alt="someone">
+
+    <hr>
+
+    <p>Closing paragraph.</p>
+  </div>
+</article>
+
+</body>
+</html>
