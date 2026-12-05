@@ -18,6 +18,9 @@
   ];
 
   const COVER_SELECTORS = [
+    // X's explicit cover hook on the server-rendered article view (observed
+    // Dec 2026) — authoritative, unlike the class-substring heuristic below.
+    '[data-article-part="cover"] img',
     '[data-testid="article-cover-image"] img',
     '[data-testid="twitterArticleCoverImage"] img',
     'a[class*="zoom"] img',

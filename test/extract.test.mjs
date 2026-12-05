@@ -32,6 +32,12 @@
  *      unmounting windows merge into one complete ordered segment list.
  *   10. Draft blank list lines (br-only / "\n" placeholder) are dropped so
  *      they cannot become empty bullets on the device.
+ *  12. Live-article regression (live-semantic-fixture.html, sanitized from
+ *      the real server-rendered page): cover resolves on the semantic
+ *      flavor via the explicit cover hook (name=orig upgrade), og:image
+ *      fallback fires when the header cover is absent, a profile_images
+ *      avatar is never used as cover, and a page with no og:image and no
+ *      header img yields null without error.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -482,6 +488,83 @@ check(
       segs11[0].items.length === 1 && segs11[0].items[0] === "Real item."
   );
   void dom11;
+}
+
+// ---- 12. Live-article regression: semantic flavor cover on the real DOM -------
+
+{
+  const LIVE_URL = "https://x.com/OGMayank/article/2128725350729547849";
+  const liveHtml = readFileSync(path.join(here, "live-semantic-fixture.html"), "utf8");
+  // The header cover anchor, as rendered on the live page.
+  const stripCover = (h) =>
+    h.replace(/<a\s+aria-label="Article cover image"[\s\S]*?<\/a>/, "");
+
+  {
+    const dom12 = loadPage(liveHtml, LIVE_URL);
+    const d12 = XATK.detect();
+    check(
+      "live semantic: mode article + flavor semantic",
+      d12.mode === "article" && d12.flavor === "semantic"
+    );
+    const cov12 = XATK.getCoverImage(d12.container);
+    check(
+      "live semantic: header cover resolves + name=orig upgrade",
+      cov12 === "https://pbs.twimg.com/media/HYrAaO7bEAA75oe?format=jpg&name=orig"
+    );
+    void dom12;
+  }
+
+  {
+    const dom12b = loadPage(stripCover(liveHtml), LIVE_URL);
+    const d12b = XATK.detect();
+    check(
+      "live semantic: still detected without header cover",
+      d12b.mode === "article" && d12b.flavor === "semantic"
+    );
+    check(
+      "live semantic: og:image fallback fires without header cover",
+      XATK.getCoverImage(d12b.container) ===
+        "https://pbs.twimg.com/media/HYrAaO7bEAA75oe.jpg?name=orig"
+    );
+    void dom12b;
+  }
+
+  {
+    // Only a profile_images avatar remains outside the body and og:image is
+    // empty — an avatar must never be promoted to the cover.
+    const dom12c = loadPage(
+      stripCover(liveHtml).replace(
+        /property="og:image" content="[^"]*"/,
+        'property="og:image" content=""'
+      ),
+      LIVE_URL
+    );
+    const d12c = XATK.detect();
+    check("live semantic: still detected without cover + og", d12c.mode === "article");
+    check(
+      "live semantic: profile_images avatar never used as cover",
+      XATK.getCoverImage(d12c.container) === null
+    );
+    void dom12c;
+  }
+
+  {
+    // No og:image meta and no header img anywhere: null, no error.
+    const dom12d = loadPage(
+      stripCover(liveHtml).replace(
+        /\n[^\n]*property="og:image" content="[^"]*"[^\n]*\n/,
+        "\n"
+      ),
+      LIVE_URL
+    );
+    const d12d = XATK.detect();
+    check("live semantic: still detected with no cover sources", d12d.mode === "article");
+    check(
+      "live semantic: no og:image + no header img -> null without error",
+      XATK.getCoverImage(d12d.container) === null
+    );
+    void dom12d;
+  }
 }
 
 if (failed) {
