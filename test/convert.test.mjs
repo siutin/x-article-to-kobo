@@ -23,6 +23,14 @@
  *      EPUB (no dangling <img>, no manifest entry) and replaced by a
  *      placeholder in the PDF; an image (cover or inline) that downloads but
  *      does not decode is dropped from the EPUB too, mirroring the PDF guard.
+ * kobo-rendering (e-ink device report: "some indents and line breakings
+ * don't look good"):
+ *   5. Blank <br>/whitespace-only segments never reach either output (they
+ *      render as stray empty lines with the device's default paragraph
+ *      indent), real hard breaks survive, and the EPUB stylesheet follows
+ *      e-ink conventions: explicit paragraph indents (device defaults never
+ *      guess), no background fills (they dither to gray slabs), and a
+ *      wrappable source URL.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -300,6 +308,64 @@ function check(name, cond) {
   check(
     "pdf bad-inline: placeholder node",
     (pdfContent || []).some((n) => n.text === "[image: corrupt-cover.png]")
+  );
+}
+
+// ---- 5. Rendering hygiene: blank segments + e-ink stylesheet --------------------
+
+{
+  // Kobo device report: "some indents and line breakings don't look good".
+  // Blank blocks (<br>-only or whitespace-only markup) render as stray empty
+  // lines with the device's default paragraph indent, in both outputs.
+  const a = article({
+    segments: [
+      { type: "text", html: "<br>" },
+      { type: "text", html: "   " },
+      { type: "text", html: "real" },
+      { type: "text", html: "hard<br>break kept" },
+      { type: "list", items: ["<br>", "keep", "   "] },
+      { type: "quote", html: "<br>" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  const css = await zip.file("OEBPS/style.css").async("string");
+
+  check("epub hygiene: br-only paragraph dropped", !xhtml.includes("<p><br/></p>"));
+  check("epub hygiene: whitespace-only paragraph dropped", !/<p>\s+<\/p>/.test(xhtml));
+  check("epub hygiene: real text kept", xhtml.includes("<p>real</p>"));
+  check("epub hygiene: hard line break kept", xhtml.includes("<p>hard<br/>break kept</p>"));
+  check(
+    "epub hygiene: blank list items dropped",
+    !xhtml.includes("<li><br/></li>") && !/<li>\s+<\/li>/.test(xhtml)
+  );
+  check("epub hygiene: real list item kept", xhtml.includes("<li>keep</li>"));
+  check("epub hygiene: blank quote dropped", !xhtml.includes("<blockquote>"));
+  check(
+    "epub hygiene: paragraphs indent explicitly (device defaults never guess)",
+    css.includes("p { text-indent: 1.2em")
+  );
+  check(
+    "epub hygiene: byline/source exempt from indent",
+    /p\.byline \{[^}]*text-indent: 0/.test(css) && /p\.source \{[^}]*text-indent: 0/.test(css)
+  );
+  check("epub hygiene: no background fills (they dither on e-ink)", !/background\s*:/.test(css));
+  check(
+    "epub hygiene: source URL wraps cleanly",
+    /p\.source a \{[^}]*overflow-wrap/.test(css)
+  );
+
+  await XCONVERT.buildPdf(a);
+  const blankNode = (n) =>
+    n.text !== undefined &&
+    (Array.isArray(n.text) ? n.text : [n]).every((r) => String(r.text ?? "").trim() === "");
+  check("pdf hygiene: no blank paragraphs", !(pdfContent || []).some(blankNode));
+  const ul = (pdfContent || []).find((n) => n.ul);
+  check("pdf hygiene: blank list items dropped", !!ul && ul.ul.length === 1);
+  check(
+    "pdf hygiene: blank quote dropped",
+    !(pdfContent || []).some((n) => n.table) // the only table would be the quote
   );
 }
 
