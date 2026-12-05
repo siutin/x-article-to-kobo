@@ -8,7 +8,7 @@
   },
   "scripts": {
     "lint": "eslint .",
-    "test": "node test/convert.test.mjs && node test/service-worker.test.mjs"
+    "test": "node test/convert.test.mjs && node test/service-worker.test.mjs && node test/extract.test.mjs"
   },
   "keywords": [],
   "author": "",
@@ -16,6 +16,7 @@
   "type": "commonjs",
   "devDependencies": {
     "eslint": "^10.16.0",
-    "globals": "^17.15.0"
+    "globals": "^17.15.0",
+    "jsdom": "^31.0.1"
   }
 }
