@@ -142,10 +142,15 @@ hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
     const imgIds = new Map(); // url -> item id/href
 
     if (article.coverUrl && images.get(article.coverUrl)) {
-      imgIds.set(article.coverUrl, `images/cover.${images.get(article.coverUrl).ext}`);
-      parts.push(
-        `<figure><img src="images/cover.${images.get(article.coverUrl).ext}" alt="cover"/></figure>`
-      );
+      // Mirror the PDF path: an image that downloads but decodes to w = 0 is
+      // broken bytes — packaging it gives a dead <img> on the device.
+      const cover = images.get(article.coverUrl);
+      if (cover.dims.w > 0) {
+        imgIds.set(article.coverUrl, `images/cover.${cover.ext}`);
+        parts.push(
+          `<figure><img src="images/cover.${cover.ext}" alt="cover"/></figure>`
+        );
+      }
     }
 
     let imgN = 0;
@@ -182,7 +187,8 @@ hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
           break;
         case "image": {
           const fetched = images.get(seg.src);
-          if (!fetched) break; // skip unfetchable images
+          // Same guard as the cover: undecodable bytes never enter the book.
+          if (!fetched || !(fetched.dims.w > 0)) break; // skip unfetchable/broken images
           // The cover seeds imgIds with images/cover.<ext> before this loop;
           // when the cover URL also appears inline, reuse that entry instead
           // of allocating a new imgN — overwriting it would leave the packaged
