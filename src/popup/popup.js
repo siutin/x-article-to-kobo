@@ -116,6 +116,12 @@
     }
     if (!res || !res.ok || res.mode !== "article") {
       els.status.textContent = "No X article detected on this page.";
+      // On an article URL, a detection miss usually means the read view never
+      // rendered — on a logged-out tab that is the login wall.
+      if (res && res.ok && res.articleRoute) {
+        els.status.textContent +=
+          " If this article is behind a login, sign in to X, open the article, and try again.";
+      }
       if (res && res.title) {
         els.title.textContent = res.title;
         els.title.style.display = "block";
@@ -137,6 +143,13 @@
     refreshDriveStatus();
     setBusy(false);
   }
+
+  // Extraction error codes (src/content/main.js) mapped to user-facing text.
+  const EXTRACT_ERRORS = {
+    "no-article": "no X article found on this page",
+    "empty":
+      "no article text found — if this article is behind a login, sign in to X, open the article, and try again",
+  };
 
   async function run(deliver) {
     const tab = await activeTab();
@@ -162,7 +175,8 @@
     if (!extract || !extract.ok) {
       setBusy(false);
       hideProgress();
-      showResult(`Extraction failed: ${(extract && extract.error) || "unknown"}`, false);
+      const code = (extract && extract.error) || "unknown";
+      showResult(`Extraction failed: ${EXTRACT_ERRORS[code] || code}`, false);
       return;
     }
 

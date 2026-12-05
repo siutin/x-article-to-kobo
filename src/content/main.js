@@ -15,6 +15,7 @@
     return {
       ok: true,
       mode: detection.mode,
+      articleRoute: XATK.isArticleRoute(),
       title: detection.title || XATK.cleanDocTitle(),
       byline,
       url: location.href,
