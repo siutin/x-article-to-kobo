@@ -102,11 +102,39 @@
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#039;");
 
-  // Sanitized inline HTML -> XHTML-safe (close <br> etc.).
+  // Sanitized inline HTML -> XHTML-safe. Whitespace hugging a hard break
+  // renders as a stray space at the start of the next line (reads as a small
+  // indent on e-ink), so drop it and normalize the tag while we are here.
   function xhtmlInline(html) {
+    return String(html || "").replace(/\s*<br\s*\/?>\s*/gi, "<br/>");
+  }
+
+  // A break at the edge of a block renders as an empty line on e-ink — trim
+  // it (plus the whitespace it hugs) from both ends.
+  function trimEdgeBreaks(html) {
     return String(html || "")
-      .replace(/<br>/g, "<br/>")
-      .replace(/<br\s*\/>/g, "<br/>");
+      .replace(/^\s*(?:<br\s*\/?>\s*)+/i, "")
+      .replace(/(?:\s*<br\s*\/?>)+\s*$/i, "")
+      .trim();
+  }
+
+  // For blocks that cannot contain paragraphs (li, hN, and every PDF block):
+  // trim edge breaks, then collapse runs of two or more breaks to a single
+  // hard break so fake paragraph spacing stops rendering as blank lines.
+  function collapseBreaks(html) {
+    return xhtmlInline(trimEdgeBreaks(html)).replace(/(?:<br\/>){2,}/gi, "<br/>");
+  }
+
+  // Split inline HTML at runs of two or more `<br>`s into paragraph parts.
+  // The source used doubled breaks as fake paragraph spacing; packaged inside
+  // one <p> they render as stray blank lines whose post-break lines also miss
+  // the paragraph's first-line treatment on e-ink readers. A single break is
+  // a legitimate hard line break (verse, addresses) and is preserved.
+  function splitBreakParagraphs(html) {
+    return trimEdgeBreaks(html)
+      .split(/(?:\s*<br\s*\/?>\s*){2,}/i)
+      .map((part) => xhtmlInline(part).trim())
+      .filter(Boolean);
   }
 
   function bylineText(article) {
@@ -118,13 +146,13 @@
   // ---- EPUB ------------------------------------------------------------------
 
   const EPUB_CSS = `
-body { font-family: Georgia, "Times New Roman", serif; margin: 1em; line-height: 1.55; color: #111; }
+body { font-family: Georgia, "Times New Roman", serif; margin: 0; line-height: 1.55; color: #111; text-indent: 0; }
 h1.title { font-size: 1.5em; margin-bottom: 0.2em; }
 p.byline { color: #555; font-size: 0.9em; margin-top: 0; }
-p.source { font-size: 0.8em; }
+p.source { font-size: 0.8em; word-wrap: break-word; overflow-wrap: break-word; }
 p.source a { color: #1d9bf0; }
 h1,h2,h3,h4,h5,h6 { font-family: Helvetica, Arial, sans-serif; line-height: 1.25; }
-p { margin: 0 0 0.9em 0; }
+p { margin: 0 0 0.9em 0; text-indent: 0; orphans: 2; widows: 2; }
 blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid #1d9bf0; color: #333; background: #f7f9f9; }
 pre { background: #f5f8fa; border: 1px solid #e1e8ed; padding: 0.7em; font-family: "Courier New", monospace; font-size: 0.85em; white-space: pre-wrap; word-wrap: break-word; }
 code { font-family: "Courier New", monospace; font-size: 0.9em; background: #eef1f3; padding: 0 0.2em; }
@@ -158,23 +186,32 @@ hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
       switch (seg.type) {
         case "heading": {
           const lvl = Math.min(6, Math.max(1, seg.level || 2));
-          parts.push(`<h${lvl}>${xhtmlInline(seg.html)}</h${lvl}>`);
+          const html = collapseBreaks(seg.html);
+          if (html) parts.push(`<h${lvl}>${html}</h${lvl}>`);
           break;
         }
         case "text":
-          parts.push(`<p>${xhtmlInline(seg.html)}</p>`);
+          for (const part of splitBreakParagraphs(seg.html)) {
+            parts.push(`<p>${part}</p>`);
+          }
           break;
         case "list": {
           const tag = seg.ordered ? "ol" : "ul";
           const items = seg.items
-            .map((i) => `<li>${xhtmlInline(i)}</li>`)
+            .map((i) => collapseBreaks(i))
+            .filter(Boolean)
+            .map((i) => `<li>${i}</li>`)
             .join("");
-          parts.push(`<${tag}>${items}</${tag}>`);
+          if (items) parts.push(`<${tag}>${items}</${tag}>`);
           break;
         }
-        case "quote":
-          parts.push(`<blockquote><p>${xhtmlInline(seg.html)}</p></blockquote>`);
+        case "quote": {
+          const paras = splitBreakParagraphs(seg.html)
+            .map((part) => `<p>${part}</p>`)
+            .join("");
+          if (paras) parts.push(`<blockquote>${paras}</blockquote>`);
           break;
+        }
         case "code":
           parts.push(
             `<pre><code${seg.language ? ` class="language-${esc(seg.language)}"` : ""}>${esc(seg.text)}</code></pre>`
@@ -333,8 +370,11 @@ ${body}
 
   // Walk sanitized inline HTML and emit pdfmake inline text objects.
   function htmlToRuns(html, base) {
+    // collapseBreaks keeps leading/trailing `<br>` from rendering as blank
+    // first/last lines and stops break runs from becoming blank lines
+    // mid-paragraph (BR below maps a single break to "\n").
     const doc = new DOMParser().parseFromString(
-      `<div>${html || ""}</div>`,
+      `<div>${collapseBreaks(html)}</div>`,
       "text/html"
     );
     const runs = [];
@@ -431,7 +471,11 @@ ${body}
           break;
         }
         case "text":
-          content.push({ text: htmlToRuns(seg.html, BODY), margin: [0, 0, 0, 9] });
+          // Mirror the EPUB body: a `<br>` run inside one source block is fake
+          // paragraph spacing, so emit real paragraphs with real margins.
+          for (const part of splitBreakParagraphs(seg.html)) {
+            content.push({ text: htmlToRuns(part, BODY), margin: [0, 0, 0, 9] });
+          }
           break;
         case "list": {
           const items = seg.items.map((i) => htmlToRuns(i, BODY));
