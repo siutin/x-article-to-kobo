@@ -17,6 +17,19 @@
  *      x.com-relative links, img alt passthrough.
  *   4. Negative detection: a non-article page reports mode "none" and
  *      extracts nothing.
+ * workstream B (edge-case audit):
+ *   5. Semantic-flavor variant (semantic-fixture.html): title/byline/date/
+ *      cover resolution + full segment walk, broken srcless figure images
+ *      dropped, avatar/profile images not treated as media.
+ *   6. Login-gated article (gated-fixture.html): detection reports "none"
+ *      and extraction yields [] — an error surfaces, never a silent export;
+ *      metadata still resolves from canonical metas.
+ *   7. Draft missing media: empty / srcless tweetPhoto containers are
+ *      skipped without breaking the surrounding segment sequence.
+ *   8. Draft fallback variant: route + >=3 data-blocks inside <article>
+ *      detects without the read-view testids (og:title fallback).
+ *   9. Very long virtualized article: scroll-sweep snapshots with mutually
+ *      unmounting windows merge into one complete ordered segment list.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -232,6 +245,217 @@ check(
   check("non-article page: not article route", !XATK.isArticleRoute());
   check("non-article page: extract returns []", XATK.extract(d2).length === 0);
   void dom2;
+}
+
+// ---- 5. Semantic-flavor variant (semantic-fixture.html) -----------------------
+
+{
+  const dom5 = loadPage(
+    readFileSync(path.join(here, "semantic-fixture.html"), "utf8"),
+    "https://x.com/aprildoe/article/555"
+  );
+  const d5 = XATK.detect();
+  check("semantic: mode article", d5.mode === "article");
+  check("semantic: flavor semantic", d5.flavor === "semantic");
+  check("semantic: title from preceding h1", d5.title === "A Semantic Flavor Article");
+
+  const by5 = XATK.getByline(d5.container);
+  check("semantic: byline name", by5 && by5.name === "April Doe");
+  check("semantic: byline handle", by5 && by5.handle === "@aprildoe");
+  check(
+    "semantic: publishedAt from article time",
+    XATK.getPublishedAt(d5.container) === "2026-11-03T09:00:00.000Z"
+  );
+  const cov5 = XATK.getCoverImage(d5.container);
+  check(
+    "semantic: header cover found + upgraded",
+    typeof cov5 === "string" && cov5.endsWith("cover_sem.jpg?name=orig")
+  );
+
+  const segs5 = XATK.extract(d5);
+  const t5 = segs5.map((s) => s.type);
+  check(
+    "semantic: ordered type sequence",
+    JSON.stringify(t5) ===
+      JSON.stringify([
+        "text", "text", "heading", "list", "list", "quote", "code",
+        "image", "image", "text", "separator", "text",
+      ])
+  );
+
+  const [p1, p2, h3, ul5, ol5, q5, c5, img5, imgFail, afterBroken, hr5, closing] = segs5;
+
+  check("semantic: p1 inline markup", p1.html === "Semantic <strong>opening</strong> paragraph.");
+  check("semantic: p2 newline becomes <br>", p2.html === "Line one<br>Line two");
+  check("semantic: h3 level", h3.level === 3 && h3.html === "Semantic Section");
+  check(
+    "semantic: ul items",
+    ul5.ordered === false && ul5.items.length === 2 && ul5.items[0].includes("<em>one</em>")
+  );
+  check("semantic: ol items", ol5.ordered === true && ol5.items.length === 2);
+  check("semantic: quote", q5.html === "A semantic quote");
+  check(
+    "semantic: code language + body",
+    c5.language === "js" && c5.text === "const a = 1;"
+  );
+  check(
+    "semantic: image alt falls back to figcaption",
+    img5.src.endsWith("body_img.jpg?name=orig") && img5.alt === "Caption text"
+  );
+  check(
+    "semantic: srcless figure img dropped",
+    segs5.filter((s) => s.type === "image").length === 2 && imgFail.alt === "will 404"
+  );
+  check("semantic: separator", hr5.type === "separator");
+  check("semantic: closing paragraph", closing.html === "Closing paragraph.");
+  void dom5;
+}
+
+// ---- 6. Login-gated article (gated-fixture.html) -------------------------------
+
+{
+  const dom6 = loadPage(
+    readFileSync(path.join(here, "gated-fixture.html"), "utf8"),
+    "https://x.com/janedoe/article/999"
+  );
+  check("gated: is article route", XATK.isArticleRoute());
+  const d6 = XATK.detect();
+  check("gated: mode none", d6.mode === "none" && d6.container === null);
+  check("gated: title cleaned from document.title", d6.title === "My Gated Article");
+  check("gated: canonical title fallback", XATK.getArticleTitle(null) === "My Gated Article");
+  const by6 = XATK.getByline(null);
+  check("gated: byline from meta", by6 && by6.name === "Jane Doe" && by6.handle === "@janedoe");
+  check("gated: publishedAt from meta", XATK.getPublishedAt(null) === "2026-11-05T12:00:00.000Z");
+  check(
+    "gated: cover falls back to og:image",
+    (XATK.getCoverImage(null) || "").endsWith("og_cover.jpg?name=orig")
+  );
+  check("gated: extract returns []", XATK.extract(d6).length === 0);
+  const swept = await XATK.extractComplete(d6);
+  check(
+    "gated: extractComplete returns [] (no silent export)",
+    Array.isArray(swept) && swept.length === 0
+  );
+  void dom6;
+}
+
+// ---- 7. Draft flavor: missing / broken media ----------------------------------
+
+{
+  const dom7 = loadPage(
+    `<!DOCTYPE html><html><body><div data-testid="twitterArticleReadView">
+      <div data-block="true"><span>Before photo.</span></div>
+      <div data-testid="tweetPhoto"></div>
+      <div data-testid="tweetPhoto"><img></div>
+      <div data-testid="tweetPhoto"><img alt="no src"></div>
+      <div data-testid="tweetPhoto"><img src="photo.png" alt="ok"></div>
+      <div data-block="true"><span>After photo.</span></div>
+    </div></body></html>`,
+    ARTICLE_URL
+  );
+  const d7 = XATK.detect();
+  check("missing media: draft detection", d7.mode === "article" && d7.flavor === "draft");
+  const segs7 = XATK.extract(d7);
+  check(
+    "missing media: empty/broken tweetPhoto skipped",
+    JSON.stringify(segs7.map((s) => s.type)) === JSON.stringify(["text", "image", "text"])
+  );
+  check(
+    "missing media: real image kept",
+    segs7[1].src.endsWith("/photo.png") && segs7[1].alt === "ok"
+  );
+  void dom7;
+}
+
+// ---- 8. Draft flavor: heuristic fallback variant -------------------------------
+
+{
+  const dom8 = loadPage(
+    `<!DOCTYPE html><html><head>
+      <meta property="og:title" content="Fallback Detection Article">
+     </head><body>
+      <article>
+        <div data-block="true"><span>Fallback paragraph one.</span></div>
+        <div data-block="true"><span>Fallback paragraph two.</span></div>
+        <div data-block="true"><span>Fallback paragraph three.</span></div>
+      </article>
+     </body></html>`,
+    "https://x.com/janedoe/article/42"
+  );
+  const d8 = XATK.detect();
+  check("fallback variant: mode article", d8.mode === "article");
+  check("fallback variant: flavor draft", d8.flavor === "draft");
+  check("fallback variant: title from og:title", d8.title === "Fallback Detection Article");
+  const segs8 = XATK.extract(d8);
+  check(
+    "fallback variant: 3 text segments",
+    segs8.length === 3 && segs8.every((s) => s.type === "text")
+  );
+  void dom8;
+}
+
+// ---- 9. Semantic flavor: div.x-article-body selector variant --------------------
+
+{
+  const dom9 = loadPage(
+    "<!DOCTYPE html><html><body><div class='x-article-body'><p>x-article-body variant paragraph.</p></div></body></html>",
+    ARTICLE_URL
+  );
+  const d9 = XATK.detect();
+  check(
+    "semantic variant: div.x-article-body detected",
+    d9.mode === "article" && d9.flavor === "semantic" && XATK.extract(d9).length === 1
+  );
+  void dom9;
+}
+
+// ---- 10. Very long article: virtualized scroll-sweep merge ----------------------
+
+{
+  const dom10 = loadPage(
+    "<!DOCTYPE html><html><body><div data-testid='twitterArticleReadView' id='rv'></div></body></html>",
+    ARTICLE_URL
+  );
+  const doc10 = dom10.window.document;
+
+  // 26 Draft blocks; X-style virtualization shows a 10-block window whose
+  // offset follows the scroll position (2-block overlap between windows).
+  const N = 26;
+  const WINDOW = 10;
+  const blocks = [];
+  for (let i = 0; i < N; i++) {
+    const d = doc10.createElement("div");
+    d.setAttribute("data-block", "true");
+    const s = doc10.createElement("span");
+    s.textContent = `Paragraph ${i} of the long article.`;
+    d.appendChild(s);
+    blocks.push(d);
+  }
+  const renderPage = (y) => {
+    const start = y < 1000 ? 0 : y < 2000 ? 8 : 16;
+    const rv = doc10.getElementById("rv");
+    rv.innerHTML = "";
+    for (let i = start; i < Math.min(N, start + WINDOW); i++) rv.appendChild(blocks[i]);
+  };
+  renderPage(0);
+
+  // jsdom has no layout engine: pin the container height and turn scrollTo
+  // into the virtualization step, exactly what extractComplete sweeps against.
+  dom10.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    return { top: 0, bottom: 3000, height: 3000, width: 700, left: 0, right: 700 };
+  };
+  dom10.window.scrollTo = (_x, y) => renderPage(y);
+
+  const d10 = XATK.detect();
+  check("long article: detection before sweep", d10.mode === "article" && d10.flavor === "draft");
+  const segs10 = await XATK.extractComplete(d10);
+  const texts10 = segs10.filter((s) => s.type === "text").map((s) => s.html);
+  check("long article: every block captured", texts10.length === N);
+  check(
+    "long article: merged in order without duplicates",
+    texts10.every((t, i) => t === `Paragraph ${i} of the long article.`)
+  );
+  void dom10;
 }
 
 if (failed) {
