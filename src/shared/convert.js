@@ -143,8 +143,41 @@
     return b.handle ? `${b.name} (${b.handle})` : b.name;
   }
 
+  // A segment whose markup carries no visible text ("", "   ", "<br>") renders
+  // as a stray empty line with the device's default paragraph indent on e-ink
+  // readers (and as a blank bullet item in the PDF). Drop those once, here,
+  // for both output formats.
+  function hasVisibleText(html) {
+    return !!xhtmlInline(html).replace(/<br\s*\/?>/g, "").trim();
+  }
+
+  function visibleSegments(article) {
+    return (article.segments || [])
+      .filter((seg) => {
+        switch (seg.type) {
+          case "text":
+          case "heading":
+          case "quote":
+            return hasVisibleText(seg.html);
+          case "list":
+            return (seg.items || []).some(hasVisibleText);
+          default:
+            return true;
+        }
+      })
+      .map((seg) =>
+        seg.type === "list"
+          ? Object.assign({}, seg, { items: seg.items.filter(hasVisibleText) })
+          : seg
+      );
+  }
+
   // ---- EPUB ------------------------------------------------------------------
 
+  // Styled for 6" e-ink (Kobo): no background fills — large low-contrast
+  // fills dither to gray slabs on e-ink, so blocks are cued by borders
+  // alone, dark enough to survive the device's grayscale panel. Spacing
+  // and indent are governed by the `p`/`body` rules (see kobo-render-001).
   const EPUB_CSS = `
 body { font-family: Georgia, "Times New Roman", serif; margin: 0; line-height: 1.55; color: #111; text-indent: 0; }
 h1.title { font-size: 1.5em; margin-bottom: 0.2em; }
@@ -153,16 +186,15 @@ p.source { font-size: 0.8em; word-wrap: break-word; overflow-wrap: break-word; }
 p.source a { color: #1d9bf0; }
 h1,h2,h3,h4,h5,h6 { font-family: Helvetica, Arial, sans-serif; line-height: 1.25; }
 p { margin: 0 0 0.9em 0; text-indent: 0; orphans: 2; widows: 2; }
-blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid #1d9bf0; color: #333; background: #f7f9f9; }
-pre { background: #f5f8fa; border: 1px solid #e1e8ed; padding: 0.7em; font-family: "Courier New", monospace; font-size: 0.85em; white-space: pre-wrap; word-wrap: break-word; }
-code { font-family: "Courier New", monospace; font-size: 0.9em; background: #eef1f3; padding: 0 0.2em; }
-pre code { background: none; padding: 0; }
+blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid #1d9bf0; color: #333; }
+pre { border: 1px solid #999; padding: 0.7em; font-family: "Courier New", monospace; font-size: 0.85em; white-space: pre-wrap; word-wrap: break-word; }
+code { font-family: "Courier New", monospace; font-size: 0.9em; }
 figure { margin: 1em 0; text-align: center; }
 figure img { max-width: 100%; height: auto; }
 figcaption { font-size: 0.8em; color: #666; margin-top: 0.3em; }
-div.math { font-style: italic; color: #333; margin: 0.8em 0; padding: 0.5em; background: #f7f9f9; }
+div.math { font-style: italic; color: #333; margin: 0.8em 0; padding: 0.5em; }
 div.math.display { text-align: center; }
-hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
+hr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }
 `;
 
   function segmentsToXhtml(article, images) {
@@ -182,7 +214,7 @@ hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
     }
 
     let imgN = 0;
-    for (const seg of article.segments) {
+    for (const seg of visibleSegments(article)) {
       switch (seg.type) {
         case "heading": {
           const lvl = Math.min(6, Math.max(1, seg.level || 2));
@@ -460,7 +492,7 @@ ${body}
     };
     pushCover();
 
-    for (const seg of article.segments) {
+    for (const seg of visibleSegments(article)) {
       switch (seg.type) {
         case "heading": {
           const sizes = { 1: 20, 2: 17, 3: 14.5, 4: 13, 5: 12, 6: 11.5 };

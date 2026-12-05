@@ -30,6 +30,8 @@
  *      detects without the read-view testids (og:title fallback).
  *   9. Very long virtualized article: scroll-sweep snapshots with mutually
  *      unmounting windows merge into one complete ordered segment list.
+ *   10. Draft blank list lines (br-only / "\n" placeholder) are dropped so
+ *      they cannot become empty bullets on the device.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -456,6 +458,30 @@ check(
     texts10.every((t, i) => t === `Paragraph ${i} of the long article.`)
   );
   void dom10;
+}
+
+// ---- 11. Draft flavor: blank list lines do not become empty bullets -------------
+
+{
+  const dom11 = loadPage(
+    `<!DOCTYPE html><html><body><div data-testid="twitterArticleReadView">
+      <ul>
+        <li data-block="true"><span><br></span></li>
+        <li data-block="true"><span>Real item.</span></li>
+        <li data-block="true"><span>\\n<br></span></li>
+      </ul>
+    </div></body></html>`,
+    ARTICLE_URL
+  );
+  const d11 = XATK.detect();
+  check("blank list lines: draft detection", d11.mode === "article" && d11.flavor === "draft");
+  const segs11 = XATK.extract(d11);
+  check(
+    "blank list lines: only the real item survives",
+    segs11.length === 1 && segs11[0].type === "list" &&
+      segs11[0].items.length === 1 && segs11[0].items[0] === "Real item."
+  );
+  void dom11;
 }
 
 if (failed) {
