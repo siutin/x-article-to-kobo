@@ -70,7 +70,9 @@ async function driveApi(token, url, options = {}) {
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+    const err = new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -100,16 +102,46 @@ async function createFolder(token, name, parentId) {
   return data.id;
 }
 
+// Folder path resolution is find-then-create, but two rapid uploads can both
+// see "not found" and each create its own folder. Resolutions are therefore
+// shared while in flight (per path), and a create that reports an
+// already-exists conflict (409) adopts the winner's folder.
+const pendingFolders = new Map();
+
 async function ensureFolderPath(token, path) {
   const segments = String(path || "/")
     .split("/")
     .map((s) => s.trim())
     .filter(Boolean);
+  const key = segments.join("/");
+  const pending = pendingFolders.get(key);
+  if (pending) return pending;
+  const resolved = resolveFolderPath(token, segments);
+  const tracked = resolved.finally(() => {
+    if (pendingFolders.get(key) === tracked) pendingFolders.delete(key);
+  });
+  pendingFolders.set(key, tracked);
+  return resolved;
+}
+
+async function resolveFolderPath(token, segments) {
   let parentId = "root";
   for (const name of segments) {
-    parentId =
-      (await findFolder(token, name, parentId)) ||
-      (await createFolder(token, name, parentId));
+    const found = await findFolder(token, name, parentId);
+    if (found) {
+      parentId = found;
+      continue;
+    }
+    try {
+      parentId = await createFolder(token, name, parentId);
+    } catch (err) {
+      // A concurrent upload may have created the folder after our search —
+      // Drive reports that as a 409 conflict; adopt its folder instead.
+      if (!err || err.status !== 409) throw err;
+      const winner = await findFolder(token, name, parentId);
+      if (!winner) throw err;
+      parentId = winner;
+    }
   }
   return parentId;
 }
@@ -156,17 +188,48 @@ async function uploadToDrive(fileBase64, filename, mime, folderPath) {
   if (!session) throw new Error("Drive API: no resumable session URI");
 
   const CHUNK = 262144; // resumable protocol requires 256 KiB multiples
+  const CHUNK_ATTEMPTS = 3;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   let start = 0;
   while (start < bytes.length) {
     const end = Math.min(start + CHUNK, bytes.length);
-    const res = await fetch(session, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Range": `bytes ${start}-${end - 1}/${bytes.length}`,
-      },
-      body: bytes.subarray(start, end),
-    });
+    // A transient failure mid-chunk (network blip, 429/5xx) is retried against
+    // the same session URI — the resumable protocol replays from the server's
+    // stored offset, so no uploaded data is lost. Anything else fails
+    // immediately; transient errors surface once retries are exhausted.
+    let res;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        res = await fetch(session, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Range": `bytes ${start}-${end - 1}/${bytes.length}`,
+          },
+          body: bytes.subarray(start, end),
+        });
+      } catch (err) {
+        if (attempt >= CHUNK_ATTEMPTS) {
+          throw new Error(
+            `Drive upload: chunk failed after ${attempt} attempts: ` +
+              String(err && err.message ? err.message : err)
+          );
+        }
+        await sleep(250 * attempt);
+        continue;
+      }
+      if (res.ok || res.status === 308) break;
+      const transient = res.status === 429 || res.status >= 500;
+      if (!transient || attempt >= CHUNK_ATTEMPTS) {
+        const body = await res.text().catch(() => "");
+        throw new Error(
+          `Drive API ${res.status}` +
+            (transient ? ` (after ${attempt} attempts)` : "") +
+            `: ${body.slice(0, 200)}`
+        );
+      }
+      await sleep(250 * attempt);
+    }
     if (res.status === 308) {
       // Resume Incomplete — server tells us how much it stored.
       const range = res.headers.get("Range"); // "bytes=0-N"
@@ -174,13 +237,16 @@ async function uploadToDrive(fileBase64, filename, mime, folderPath) {
       reportProgress("upload", Math.round((start / bytes.length) * 100));
       continue;
     }
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+    const file = await res.json();
+    if (!file || !file.id) {
+      throw new Error("Drive upload: success response without a file id");
     }
     reportProgress("upload", 100);
-    return res.json();
+    return file;
   }
+  // Zero-byte payloads skip the chunk loop entirely, so nothing has verified
+  // the upload — fail rather than report success without a file id.
+  throw new Error("Drive upload: no final response from resumable session");
 }
 
 // ---- messages ---------------------------------------------------------------
@@ -200,7 +266,9 @@ async function handleConvert(message) {
   };
 
   // Local copy via chrome.downloads — reliable from the service worker; a
-  // data: URL avoids needing a blob URL (unavailable in SW contexts).
+  // data: URL avoids needing a blob URL (unavailable in SW contexts). Tradeoff:
+  // the base64 data URL roughly triples peak memory on image-heavy articles —
+  // see "Known limits" in the README (hardening-001 A5).
   if (deliver === "download" || deliver === "both") {
     try {
       await chrome.downloads.download({

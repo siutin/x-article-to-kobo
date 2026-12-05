@@ -67,16 +67,30 @@
     return tab;
   }
 
+  function optionsLink() {
+    const a = document.createElement("a");
+    a.href = "#";
+    a.id = "optlink";
+    a.textContent = "options";
+    return a;
+  }
+
   async function refreshDriveStatus() {
     try {
       const s = await chrome.runtime.sendMessage({ type: "XATK_DRIVE_STATUS" });
       driveOn = !!(s && s.enabled);
       if (s && s.enabled) {
-        els.drive.innerHTML = `Drive: on → <b>${s.folderPath}</b>`;
+        // folderPath is user-set (options) — text nodes only, never innerHTML.
+        els.drive.textContent = "Drive: on → ";
+        const b = document.createElement("b");
+        b.textContent = s.folderPath;
+        els.drive.appendChild(b);
       } else if (s && s.oauthConfigured) {
-        els.drive.innerHTML = `Drive: off — connect in <a href="#" id="optlink">options</a>`;
+        els.drive.textContent = "Drive: off — connect in ";
+        els.drive.appendChild(optionsLink());
       } else {
-        els.drive.innerHTML = `Drive: not configured — see <a href="#" id="optlink">options</a>`;
+        els.drive.textContent = "Drive: not configured — see ";
+        els.drive.appendChild(optionsLink());
       }
       const link = document.getElementById("optlink");
       if (link) link.onclick = (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); };
