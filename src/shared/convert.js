@@ -183,9 +183,19 @@ hr { border: none; border-top: 1px solid #e1e8ed; margin: 1.5em 0; }
         case "image": {
           const fetched = images.get(seg.src);
           if (!fetched) break; // skip unfetchable images
-          imgN += 1;
-          const href = `images/img${imgN}.${fetched.ext}`;
-          imgIds.set(seg.src, href);
+          // The cover seeds imgIds with images/cover.<ext> before this loop;
+          // when the cover URL also appears inline, reuse that entry instead
+          // of allocating a new imgN — overwriting it would leave the packaged
+          // cover file unreferenced and attach properties="cover-image" to the
+          // imgN manifest item.
+          let href;
+          if (seg.src === article.coverUrl && imgIds.has(seg.src)) {
+            href = imgIds.get(seg.src);
+          } else {
+            imgN += 1;
+            href = `images/img${imgN}.${fetched.ext}`;
+            imgIds.set(seg.src, href);
+          }
           const alt = seg.alt ? `<figcaption>${esc(seg.alt)}</figcaption>` : "";
           parts.push(
             `<figure><img src="${href}" alt="${esc(seg.alt || "image")}"/>${alt}</figure>`
@@ -388,7 +398,10 @@ ${body}
 
     const pushCover = () => {
       const c = article.coverUrl && images.get(article.coverUrl);
-      if (!c) return;
+      // Mirror the inline-image guard below: a cover that downloads but
+      // decodes to w = 0/NaN must be dropped, or pdfmake gets width/height 0
+      // and the whole PDF export can throw.
+      if (!c || !c.dims || !(c.dims.w > 0)) return;
       const { w, h } = c.dims;
       const scale = w > MAX_IMG_WIDTH_PT ? MAX_IMG_WIDTH_PT / w : 1;
       content.push({

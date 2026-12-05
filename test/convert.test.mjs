@@ -1,0 +1,233 @@
+/*!
+ * x-article-to-kobo — conversion regression checks (plain Node, no tooling).
+ *
+ * qa-fixes-001: runs the real src/shared/convert.js against the vendored
+ * JSZip/pdfmake builds, with small stubs for the browser-only primitives
+ * convert.js touches (fetch, FileReader, Image). The Image stub sniffs
+ * PNG/JPEG/GIF headers, so an undecodable image reports w = 0 exactly like a
+ * failed decode in the browser (imageDims -> { w: 0, h: 0 }).
+ *
+ *   node test/convert.test.mjs
+ *
+ * Covering the qa-fixes-001 acceptance criteria:
+ *   1. EPUB with the cover URL repeated as an inline image: images/cover.<ext>
+ *      packaged, no dangling <img src>, exactly one resolvable
+ *      properties="cover-image" item.
+ *   2. PDF with a cover that downloads but does not decode: export succeeds,
+ *      document renders without the cover image.
+ *   3. Regressions: cover-only / inline-only / no-image articles keep their
+ *      previous structure.
+ */
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const require_ = createRequire(import.meta.url);
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+globalThis.JSZip = require_(path.join(here, "../vendor/jszip.min.js"));
+// pdfMake must exist before vfs_fonts.js registers its fonts into it.
+globalThis.pdfMake = require_(path.join(here, "../vendor/pdfmake.min.js"));
+globalThis.pdfMake.addVirtualFileSystem(
+  require_(path.join(here, "../vendor/vfs_fonts.js"))
+);
+require_(path.join(here, "../src/shared/convert.js"));
+
+// ---- browser primitives ----------------------------------------------------
+
+// PNG: IHDR dims at offsets 16/20. JPEG: scan for a SOF marker. GIF: logical
+// screen size at 6/8. Anything else -> null, mirroring a failed decode.
+function decodeSize(bytes) {
+  if (bytes.length > 24 && bytes[0] === 0x89 && bytes[1] === 0x50) {
+    return { w: bytes.readUInt32BE(16), h: bytes.readUInt32BE(20) };
+  }
+  if (bytes.length > 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    for (let i = 2; i < bytes.length - 9; ) {
+      if (bytes[i] !== 0xff) {
+        i += 1;
+        continue;
+      }
+      const marker = bytes[i + 1];
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc
+      ) {
+        return { h: bytes.readUInt16BE(i + 5), w: bytes.readUInt16BE(i + 7) };
+      }
+      i += 2 + bytes.readUInt16BE(i + 2);
+    }
+  }
+  if (bytes.length > 10 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return { w: bytes.readUInt16LE(6), h: bytes.readUInt16LE(8) };
+  }
+  return null;
+}
+
+globalThis.FileReader = class FileReader {
+  readAsDataURL(blob) {
+    blob.arrayBuffer().then(
+      (ab) => {
+        this.result = `data:${blob.type || "application/octet-stream"};base64,${Buffer.from(ab).toString("base64")}`;
+        this.onload && this.onload();
+      },
+      (err) => this.onerror && this.onerror(err)
+    );
+  }
+};
+
+globalThis.Image = class Image {
+  set src(url) {
+    const m = /^data:[^,]*;base64,(.*)$/s.exec(String(url));
+    const size = m && decodeSize(Buffer.from(m[1], "base64"));
+    setTimeout(() => {
+      if (size) {
+        this.naturalWidth = size.w;
+        this.naturalHeight = size.h;
+        this.onload && this.onload();
+      } else {
+        this.onerror && this.onerror();
+      }
+    }, 0);
+  }
+};
+
+const FIXTURES = {
+  "cover.png": { mime: "image/png", bytes: readFileSync(path.join(here, "cover.png")) },
+  "photo.png": { mime: "image/png", bytes: readFileSync(path.join(here, "photo.png")) },
+  // Downloads fine, but is not a decodable image (corrupt-cover variant).
+  "corrupt-cover.png": { mime: "image/png", bytes: Buffer.from("definitely not a PNG") },
+};
+
+globalThis.fetch = async (url) => {
+  const f = FIXTURES[String(url)];
+  if (!f) return { ok: false, status: 404, blob: async () => null };
+  return { ok: true, status: 200, blob: async () => new Blob([f.bytes], { type: f.mime }) };
+};
+
+// Capture every pdfmake document definition so tests can inspect the content
+// nodes convert.js produced.
+let pdfContent = null;
+const realCreatePdf = globalThis.pdfMake.createPdf.bind(globalThis.pdfMake);
+globalThis.pdfMake.createPdf = (docDefinition) => {
+  pdfContent = docDefinition.content;
+  return realCreatePdf(docDefinition);
+};
+
+// ---- helpers ---------------------------------------------------------------
+
+const ARTICLE = {
+  title: "Fixture Article",
+  url: "https://x.com/janedoe/article/1234567890",
+  byline: { name: "Jane Doe", handle: "@janedoe" },
+  publishedAt: "2026-12-01T10:00:00.000Z",
+};
+
+const article = (over) => Object.assign({}, ARTICLE, { segments: [] }, over);
+
+async function unzip(blob) {
+  return JSZip.loadAsync(Buffer.from(await blob.arrayBuffer()));
+}
+
+function imgSrcs(xhtml) {
+  return [...xhtml.matchAll(/<img src="([^"]+)"/g)].map((m) => m[1]);
+}
+
+let failed = 0;
+function check(name, cond) {
+  if (cond) {
+    console.log(`  ok  ${name}`);
+  } else {
+    failed += 1;
+    console.error(`FAIL  ${name}`);
+  }
+}
+
+// ---- 1. EPUB: cover URL reused as inline image -----------------------------
+
+{
+  const a = article({
+    coverUrl: "cover.png",
+    segments: [
+      { type: "text", html: "before" },
+      { type: "image", src: "cover.png", alt: "repeated cover" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const names = Object.keys(zip.files);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+
+  check("epub dup: OEBPS/images/cover.png packaged", zip.file("OEBPS/images/cover.png") != null);
+  check("epub dup: no duplicate imgN entry", !names.some((n) => /^OEBPS\/images\/img\d+\./.test(n)));
+  const srcs = imgSrcs(xhtml);
+  check("epub dup: body <img> reuses images/cover.png", srcs.filter((s) => s === "images/cover.png").length === 2);
+  check("epub dup: every <img src> resolves in the zip", srcs.every((s) => zip.file(`OEBPS/${s}`) != null));
+  const coverItems = opf.match(/<item [^>]*properties="cover-image"\/>/g) || [];
+  check("epub dup: exactly one cover-image item", coverItems.length === 1);
+  const item = coverItems[0] || "";
+  const href = (/href="([^"]+)"/.exec(item) || [])[1];
+  check("epub dup: cover-image item id=cover-img", item.includes('id="cover-img"'));
+  check("epub dup: cover-image href packaged", href != null && zip.file(`OEBPS/${href}`) != null);
+}
+
+// ---- 2. PDF: cover that downloads but does not decode -----------------------
+
+{
+  const a = article({ coverUrl: "corrupt-cover.png" });
+  try {
+    const { blob } = await XCONVERT.buildPdf(a);
+    const head = Buffer.from(await blob.slice(0, 5).arrayBuffer()).toString();
+    check("pdf bad-cover: export succeeds", head === "%PDF-");
+    check("pdf bad-cover: no cover image node", !(pdfContent || []).some((n) => n.image));
+  } catch (e) {
+    check("pdf bad-cover: export succeeds", false);
+    console.error(e);
+  }
+}
+
+// ---- 3. Regressions ---------------------------------------------------------
+
+{
+  const a = article({ coverUrl: "cover.png" });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const srcs = imgSrcs(await zip.file("OEBPS/content.xhtml").async("string"));
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  check("epub cover-only: cover packaged and referenced", zip.file("OEBPS/images/cover.png") != null && srcs.join() === "images/cover.png");
+  check("epub cover-only: one cover-image item", (opf.match(/properties="cover-image"/g) || []).length === 1);
+  await XCONVERT.buildPdf(a);
+  check("pdf cover-only: cover node present", (pdfContent || []).filter((n) => n.image).length === 1);
+}
+
+{
+  const a = article({ segments: [{ type: "image", src: "photo.png", alt: "photo" }] });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const srcs = imgSrcs(await zip.file("OEBPS/content.xhtml").async("string"));
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  check("epub inline-only: img1 packaged and referenced", zip.file("OEBPS/images/img1.png") != null && srcs.join() === "images/img1.png");
+  check("epub inline-only: no cover-image property", !opf.includes("cover-image"));
+  await XCONVERT.buildPdf(a);
+  check("pdf inline-only: image node present", (pdfContent || []).some((n) => n.image));
+}
+
+{
+  const a = article({});
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  check("epub no-image: no image entries", !Object.keys(zip.files).some((n) => n.startsWith("OEBPS/images/")));
+  await XCONVERT.buildPdf(a);
+  check("pdf no-image: no image nodes", !(pdfContent || []).some((n) => n.image));
+}
+
+if (failed) {
+  console.error(`\n${failed} check(s) failed`);
+  process.exitCode = 1;
+} else {
+  console.log("\nall checks passed");
+}
