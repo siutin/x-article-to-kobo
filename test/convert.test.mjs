@@ -29,6 +29,12 @@
  *      hard break dropped, single hard breaks preserved; the stylesheet
  *      declares text-indent: 0, leaves page margins to the device, and lets
  *      the long source URL wrap.
+ * kobo-rendering-salvage (PR #6 intent surviving PR #5):
+ *   6. Blank text/heading/quote segments and blank list items never reach
+ *      either output (on the PDF they rendered as blank bullet items, quote
+ *      tables, and heading gaps); real hard breaks survive. The EPUB
+ *      stylesheet carries no background fills (they dither to gray slabs on
+ *      e-ink); pre/hr borders are dark enough to remain the visual cue.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -415,6 +421,66 @@ const isBlankRun = (r) => typeof r.text === "string" && /^\s*$/.test(r.text);
     allRuns.every(
       (r, i) => i === 0 || !(typeof r.text === "string" && /^ /.test(r.text) && isBlankRun(allRuns[i - 1]))
     )
+  );
+}
+
+// ---- 6. Rendering hygiene: blank segments + e-ink fills ------------------------
+
+{
+  // Kobo device report: "some indents and line breakings don't look good".
+  // Blank blocks (<br>-only or whitespace-only markup) render as stray empty
+  // lines with the device's default paragraph indent — and on the PDF, blank
+  // list items became empty bullets, blank quotes an empty quote table.
+  const a = article({
+    segments: [
+      { type: "text", html: "<br>" },
+      { type: "text", html: "   " },
+      { type: "text", html: "real" },
+      { type: "text", html: "hard<br>break kept" },
+      { type: "list", items: ["<br>", "keep", "   "] },
+      { type: "quote", html: "<br>" },
+      { type: "heading", level: 2, html: "<br>" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  const css = await zip.file("OEBPS/style.css").async("string");
+
+  check("epub hygiene: br-only paragraph dropped", !xhtml.includes("<p><br/></p>"));
+  check("epub hygiene: whitespace-only paragraph dropped", !/<p>\s+<\/p>/.test(xhtml));
+  check("epub hygiene: real text kept", xhtml.includes("<p>real</p>"));
+  check("epub hygiene: hard line break kept", xhtml.includes("<p>hard<br/>break kept</p>"));
+  check(
+    "epub hygiene: blank list items dropped",
+    !xhtml.includes("<li><br/></li>") && !/<li>\s+<\/li>/.test(xhtml)
+  );
+  check("epub hygiene: real list item kept", xhtml.includes("<li>keep</li>"));
+  check("epub hygiene: blank quote dropped", !xhtml.includes("<blockquote>"));
+  check("epub hygiene: blank heading dropped", !/<h2>\s*<\/h2>/.test(xhtml));
+  check(
+    "epub hygiene: no background fills (they dither to gray slabs on e-ink)",
+    !/background\s*:/.test(css)
+  );
+  check(
+    "epub hygiene: pre keeps a visible border as its cue",
+    /pre \{[^}]*border: 1px solid #999/.test(css)
+  );
+  check(
+    "epub hygiene: hr darkened for e-ink contrast",
+    /hr \{[^}]*border-top: 1px solid #999/.test(css)
+  );
+
+  await XCONVERT.buildPdf(a);
+  const blankNode = (n) =>
+    n.text !== undefined &&
+    (Array.isArray(n.text) ? n.text : [n]).every((r) => String(r.text ?? "").trim() === "");
+  check("pdf hygiene: no blank paragraphs", !(pdfContent || []).some(blankNode));
+  const ul = (pdfContent || []).find((n) => n.ul);
+  check("pdf hygiene: blank list items dropped", !!ul && ul.ul.length === 1);
+  check(
+    "pdf hygiene: blank quote dropped",
+    !(pdfContent || []).some((n) => n.table) // the only table would be the quote
   );
 }
 

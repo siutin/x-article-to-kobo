@@ -93,7 +93,9 @@
             pendingList = { type: "list", ordered, items: [] };
           }
           const html = sanitizeInline(el);
-          if (html) pendingList.items.push(html);
+          // Same filler guard as text blocks: a blank Draft line inside a
+          // list would otherwise become an empty bullet on the device.
+          if (html && !isFillerText(plainText(el))) pendingList.items.push(html);
           continue;
         }
 
