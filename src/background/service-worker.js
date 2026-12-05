@@ -266,7 +266,9 @@ async function handleConvert(message) {
   };
 
   // Local copy via chrome.downloads — reliable from the service worker; a
-  // data: URL avoids needing a blob URL (unavailable in SW contexts).
+  // data: URL avoids needing a blob URL (unavailable in SW contexts). Tradeoff:
+  // the base64 data URL roughly triples peak memory on image-heavy articles —
+  // see "Known limits" in the README (hardening-001 A5).
   if (deliver === "download" || deliver === "both") {
     try {
       await chrome.downloads.download({
