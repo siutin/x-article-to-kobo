@@ -104,6 +104,15 @@ Then edit, hit **reload** on `chrome://extensions`, refresh the article page.
 | `x.com`, `twitter.com`, `pbs.twimg.com` | Read article pages + fetch images |
 | `googleapis.com` | Drive API (only when connected) |
 
+## Known limits
+
+- **Memory on large downloads** — downloaded files travel through a base64
+  `data:` URL (blob URLs are unavailable in service-worker contexts), so peak
+  memory is roughly 3× the article's media size on image-heavy pieces; very
+  large articles may be limited by available memory. Avoiding this needs a
+  blob-URL handoff from the offscreen document that outlives the download —
+  deferred as not worth the lifecycle risk for now.
+
 ## Acknowledgements
 
 Content-script detection/extraction adapted from
