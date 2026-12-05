@@ -188,27 +188,54 @@ async function uploadToDrive(fileBase64, filename, mime, folderPath) {
   if (!session) throw new Error("Drive API: no resumable session URI");
 
   const CHUNK = 262144; // resumable protocol requires 256 KiB multiples
+  const CHUNK_ATTEMPTS = 3;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   let start = 0;
   while (start < bytes.length) {
     const end = Math.min(start + CHUNK, bytes.length);
-    const res = await fetch(session, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Range": `bytes ${start}-${end - 1}/${bytes.length}`,
-      },
-      body: bytes.subarray(start, end),
-    });
+    // A transient failure mid-chunk (network blip, 429/5xx) is retried against
+    // the same session URI — the resumable protocol replays from the server's
+    // stored offset, so no uploaded data is lost. Anything else fails
+    // immediately; transient errors surface once retries are exhausted.
+    let res;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        res = await fetch(session, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Range": `bytes ${start}-${end - 1}/${bytes.length}`,
+          },
+          body: bytes.subarray(start, end),
+        });
+      } catch (err) {
+        if (attempt >= CHUNK_ATTEMPTS) {
+          throw new Error(
+            `Drive upload: chunk failed after ${attempt} attempts: ` +
+              String(err && err.message ? err.message : err)
+          );
+        }
+        await sleep(250 * attempt);
+        continue;
+      }
+      if (res.ok || res.status === 308) break;
+      const transient = res.status === 429 || res.status >= 500;
+      if (!transient || attempt >= CHUNK_ATTEMPTS) {
+        const body = await res.text().catch(() => "");
+        throw new Error(
+          `Drive API ${res.status}` +
+            (transient ? ` (after ${attempt} attempts)` : "") +
+            `: ${body.slice(0, 200)}`
+        );
+      }
+      await sleep(250 * attempt);
+    }
     if (res.status === 308) {
       // Resume Incomplete — server tells us how much it stored.
       const range = res.headers.get("Range"); // "bytes=0-N"
       start = range ? parseInt(range.split("-")[1], 10) + 1 : end;
       reportProgress("upload", Math.round((start / bytes.length) * 100));
       continue;
-    }
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
     }
     reportProgress("upload", 100);
     return res.json();

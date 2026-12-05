@@ -137,5 +137,87 @@ function check(name, cond) {
   );
 }
 
+// ---- A2: resumable-upload chunk retry ---------------------------------------
+
+function base64OfSize(n) {
+  return Buffer.from(new Uint8Array(n).fill(65)).toString("base64");
+}
+
+const EPUB = { filename: "a.epub", mime: "application/epub+zip", path: "/" };
+
+{
+  const calls = scriptFetch([
+    initSession(),
+    res({ status: 503, text: "backend" }),
+    res({ status: 503, text: "backend" }),
+    res({ status: 308, headers: { range: "bytes=0-2047" } }), // partial store
+    res({ json: { id: "file-1" } }),
+  ]);
+  const file = await uploadToDrive(
+    base64OfSize(4096), EPUB.filename, EPUB.mime, EPUB.path
+  );
+  check(
+    "A2: transient 503s + partial 308 are retried to completion",
+    file.id === "file-1" &&
+      calls.filter((c) => c.method === "PUT").length === 4
+  );
+}
+
+{
+  const calls = scriptFetch([
+    initSession(),
+    () => { throw new Error("network blip"); }, // fetch rejects mid-chunk
+    res({ json: { id: "file-2" } }),
+  ]);
+  const file = await uploadToDrive(
+    base64OfSize(1024), EPUB.filename, EPUB.mime, EPUB.path
+  );
+  check(
+    "A2: network failure mid-chunk is retried",
+    file.id === "file-2" &&
+      calls.filter((c) => c.method === "PUT").length === 2
+  );
+}
+
+{
+  scriptFetch([
+    initSession(),
+    res({ status: 500, text: "e1" }),
+    res({ status: 500, text: "e2" }),
+    res({ status: 500, text: "e3" }),
+  ]);
+  let threw = null;
+  try {
+    await uploadToDrive(base64OfSize(1024), EPUB.filename, EPUB.mime, EPUB.path);
+  } catch (e) {
+    threw = e;
+  }
+  check(
+    "A2: exhausted retries surface a clear error",
+    threw != null && /after 3 attempts/.test(threw.message)
+  );
+}
+
+{
+  const calls = scriptFetch([
+    initSession(),
+    res({ status: 400, text: "bad request" }),
+  ]);
+  let threw = null;
+  try {
+    await uploadToDrive(base64OfSize(1024), EPUB.filename, EPUB.mime, EPUB.path);
+  } catch (e) {
+    threw = e;
+  }
+  check(
+    "A2: non-transient 4xx fails immediately, without retry",
+    threw != null &&
+      /Drive API 400/.test(threw.message) &&
+      calls.filter((c) => c.method === "PUT").length === 1
+  );
+}
+
+// ---- A3: never report success without a file id ------------------------------
+
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 if (failed) process.exitCode = 1;
