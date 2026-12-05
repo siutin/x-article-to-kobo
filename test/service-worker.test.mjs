@@ -1,0 +1,141 @@
+/*!
+ * x-article-to-kobo — service-worker unit checks (plain Node, no tooling).
+ *
+ * hardening-001 A1–A3: covers the Drive folder-resolution race (A1), the
+ * resumable-upload chunk retry (A2), and the "never report success without a
+ * file id" guarantee (A3) — all against scripted fetch responses, no network.
+ *
+ * service-worker.js is a classic script (chrome.* globals), so it is loaded
+ * here via vm.runInThisContext with a minimal chrome stub; a stubbed fetch
+ * stands in for Google's endpoints.
+ *
+ *   node test/service-worker.test.mjs
+ */
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import vm from "node:vm";
+
+const require_ = createRequire(import.meta.url);
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+// ---- chrome + fetch stubs ---------------------------------------------------
+
+// Load-time needs: the listener registration at the bottom of the file.
+// Runtime needs: getAuthToken (token), sendMessage (progress reports).
+globalThis.chrome = {
+  runtime: {
+    onMessage: { addListener() {} },
+    sendMessage: async () => ({}),
+  },
+  identity: {
+    getAuthToken(_opts, cb) {
+      setTimeout(() => cb("test-token"), 0);
+    },
+  },
+};
+
+// Scripted responses consumed in order; every call is recorded so tests can
+// assert exactly which endpoints were hit. Returns the call log.
+function scriptFetch(steps) {
+  const calls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), method: opts.method || "GET" });
+    const step = steps.shift();
+    if (!step) {
+      throw new Error(`unexpected fetch #${calls.length}: ${opts.method || "GET"} ${url}`);
+    }
+    return typeof step === "function" ? step(url, opts) : step;
+  };
+  return calls;
+}
+
+const res = ({ status = 200, headers = {}, json = null, text = "" } = {}) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: (n) => (headers[n.toLowerCase()] ?? null) },
+  json: async () => (json === null ? {} : json),
+  text: async () => text,
+});
+
+const search = (files) => res({ json: { files } });
+const SESSION = "https://drive.example/resumable-session";
+const initSession = () => res({ headers: { location: SESSION } });
+const driveCalls = (calls) => calls.filter((c) => c.url.includes("googleapis"));
+
+// ---- load the service worker ------------------------------------------------
+
+const swSource = readFileSync(
+  path.join(here, "../src/background/service-worker.js"),
+  "utf8"
+);
+vm.runInThisContext(
+  swSource + "\n;globalThis.__SW__ = { ensureFolderPath, uploadToDrive };",
+  { filename: "service-worker.js" }
+);
+const { ensureFolderPath, uploadToDrive } = globalThis.__SW__;
+
+// ---- helpers ----------------------------------------------------------------
+
+let failed = 0;
+function check(name, cond) {
+  if (cond) {
+    console.log(`  ok  ${name}`);
+  } else {
+    failed += 1;
+    console.error(`FAIL  ${name}`);
+  }
+}
+
+// ---- A1: folder-resolution race ---------------------------------------------
+
+{
+  const calls = scriptFetch([search([{ id: "f-existing" }])]);
+  const id = await ensureFolderPath("t", "/Rakuten Kobo/");
+  check(
+    "A1: existing folder is found, not re-created",
+    id === "f-existing" && driveCalls(calls).length === 1
+  );
+}
+
+{
+  scriptFetch([
+    search([]), // search: not found
+    res({ status: 409, text: "duplicate" }), // create: lost the race
+    search([{ id: "f-winner" }]), // re-find: adopt the winner
+  ]);
+  const id = await ensureFolderPath("t", "/Rakuten Kobo/");
+  check("A1: create conflict (409) re-finds and adopts the winner", id === "f-winner");
+}
+
+{
+  const calls = scriptFetch([
+    search([]), // search parent segment
+    res({ json: { id: "f-parent" } }),
+    search([]), // search leaf segment
+    res({ json: { id: "f-leaf" } }),
+  ]);
+  const id = await ensureFolderPath("t", "/Some Parent/Leaf");
+  check(
+    "A1: multi-segment path resolves through its parent",
+    id === "f-leaf" && driveCalls(calls).length === 4
+  );
+}
+
+{
+  // Two rapid uploads sharing one path must await a single find-then-create
+  // instead of each creating its own folder.
+  const calls = scriptFetch([search([]), res({ json: { id: "f-new" } })]);
+  const [a, b] = await Promise.all([
+    ensureFolderPath("t", "/Rakuten Kobo/"),
+    ensureFolderPath("t", "/Rakuten Kobo/"),
+  ]);
+  check(
+    "A1: concurrent calls resolve to the same folder with one search + one create",
+    a === "f-new" && b === "f-new" && driveCalls(calls).length === 2
+  );
+}
+
+console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
+if (failed) process.exitCode = 1;

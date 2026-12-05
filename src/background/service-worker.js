@@ -70,7 +70,9 @@ async function driveApi(token, url, options = {}) {
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+    const err = new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -100,16 +102,46 @@ async function createFolder(token, name, parentId) {
   return data.id;
 }
 
+// Folder path resolution is find-then-create, but two rapid uploads can both
+// see "not found" and each create its own folder. Resolutions are therefore
+// shared while in flight (per path), and a create that reports an
+// already-exists conflict (409) adopts the winner's folder.
+const pendingFolders = new Map();
+
 async function ensureFolderPath(token, path) {
   const segments = String(path || "/")
     .split("/")
     .map((s) => s.trim())
     .filter(Boolean);
+  const key = segments.join("/");
+  const pending = pendingFolders.get(key);
+  if (pending) return pending;
+  const resolved = resolveFolderPath(token, segments);
+  const tracked = resolved.finally(() => {
+    if (pendingFolders.get(key) === tracked) pendingFolders.delete(key);
+  });
+  pendingFolders.set(key, tracked);
+  return resolved;
+}
+
+async function resolveFolderPath(token, segments) {
   let parentId = "root";
   for (const name of segments) {
-    parentId =
-      (await findFolder(token, name, parentId)) ||
-      (await createFolder(token, name, parentId));
+    const found = await findFolder(token, name, parentId);
+    if (found) {
+      parentId = found;
+      continue;
+    }
+    try {
+      parentId = await createFolder(token, name, parentId);
+    } catch (err) {
+      // A concurrent upload may have created the folder after our search —
+      // Drive reports that as a 409 conflict; adopt its folder instead.
+      if (!err || err.status !== 409) throw err;
+      const winner = await findFolder(token, name, parentId);
+      if (!winner) throw err;
+      parentId = winner;
+    }
   }
   return parentId;
 }

@@ -7,7 +7,8 @@
     "test": "test"
   },
   "scripts": {
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "node test/convert.test.mjs && node test/service-worker.test.mjs"
   },
   "keywords": [],
   "author": "",
