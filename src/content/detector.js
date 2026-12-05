@@ -200,7 +200,7 @@
       const hi = lines.findIndex((s) => /^@[\w]+$/.test(s));
       if (hi < 0) continue;
       const looksLikeByline = lines.some((l) =>
-        /\b(min|hr)\s+read\b|\bJan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec\b/i.test(l)
+        /\b(?:min|hr)\s+read\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/i.test(l)
       );
       if (!looksLikeByline) continue;
       if (!best || lines.length < best.lines.length) {
