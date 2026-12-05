@@ -219,5 +219,40 @@ const EPUB = { filename: "a.epub", mime: "application/epub+zip", path: "/" };
 
 // ---- A3: never report success without a file id ------------------------------
 
+{
+  scriptFetch([initSession()]);
+  let threw = null;
+  let returned;
+  try {
+    returned = await uploadToDrive("", "empty.epub", EPUB.mime, EPUB.path);
+  } catch (e) {
+    threw = e;
+  }
+  check(
+    "A3: empty payload throws instead of returning undefined",
+    threw instanceof Error && returned === undefined
+  );
+}
+
+{
+  scriptFetch([
+    initSession(),
+    res({ json: {} }), // 200 OK, no id in the body
+  ]);
+  let threw = null;
+  let returned;
+  try {
+    returned = await uploadToDrive(
+      base64OfSize(1024), EPUB.filename, EPUB.mime, EPUB.path
+    );
+  } catch (e) {
+    threw = e;
+  }
+  check(
+    "A3: 200 response without a file id throws instead of returning undefined",
+    threw instanceof Error && returned === undefined
+  );
+}
+
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 if (failed) process.exitCode = 1;

@@ -237,9 +237,16 @@ async function uploadToDrive(fileBase64, filename, mime, folderPath) {
       reportProgress("upload", Math.round((start / bytes.length) * 100));
       continue;
     }
+    const file = await res.json();
+    if (!file || !file.id) {
+      throw new Error("Drive upload: success response without a file id");
+    }
     reportProgress("upload", 100);
-    return res.json();
+    return file;
   }
+  // Zero-byte payloads skip the chunk loop entirely, so nothing has verified
+  // the upload — fail rather than report success without a file id.
+  throw new Error("Drive upload: no final response from resumable session");
 }
 
 // ---- messages ---------------------------------------------------------------
