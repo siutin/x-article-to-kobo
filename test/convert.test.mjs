@@ -23,6 +23,12 @@
  *      EPUB (no dangling <img>, no manifest entry) and replaced by a
  *      placeholder in the PDF; an image (cover or inline) that downloads but
  *      does not decode is dropped from the EPUB too, mirroring the PDF guard.
+ * kobo-render-001 (e-ink indent/line-break audit):
+ *   5. Break hygiene + stylesheet: edge `<br>`s dropped, `<br>` runs split
+ *      into real paragraphs (EPUB) / real blocks (PDF), whitespace hugging a
+ *      hard break dropped, single hard breaks preserved; the stylesheet
+ *      declares text-indent: 0, leaves page margins to the device, and lets
+ *      the long source URL wrap.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -300,6 +306,115 @@ function check(name, cond) {
   check(
     "pdf bad-inline: placeholder node",
     (pdfContent || []).some((n) => n.text === "[image: corrupt-cover.png]")
+  );
+}
+
+// ---- 5. Kobo e-ink rendering: break hygiene + stylesheet -----------------------
+
+const isBlankRun = (r) => typeof r.text === "string" && /^\s*$/.test(r.text);
+
+{
+  const a = article({
+    url: "https://example.com/a/very/long/unbreakable/article/url/slug-9876543210",
+    segments: [
+      { type: "text", html: "trailing break<br>" },
+      { type: "text", html: "para one<br><br>para two" },
+      { type: "text", html: "<br>leading break" },
+      { type: "text", html: "verse:<br>  line two<br>  line three" },
+      { type: "heading", level: 2, html: "Section One<br>" },
+      {
+        type: "list",
+        ordered: false,
+        items: [
+          "bullet one<br><br>bullet one continued",
+          "bullet three with a trailing break<br>",
+        ],
+      },
+      { type: "quote", html: "quoted first<br><br>quoted second" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  const css = await zip.file("OEBPS/style.css").async("string");
+
+  check(
+    "kobo epub: trailing <br> dropped from paragraph",
+    xhtml.includes("<p>trailing break</p>")
+  );
+  check(
+    "kobo epub: <br> run splits into real paragraphs",
+    xhtml.includes("<p>para one</p>") && xhtml.includes("<p>para two</p>")
+  );
+  check(
+    "kobo epub: leading <br> dropped from paragraph",
+    xhtml.includes("<p>leading break</p>")
+  );
+  check(
+    "kobo epub: no <p> starts or ends with a break",
+    !/<p>(?:\s|<br\/>)/.test(xhtml) && !/(?:<br\/>|\s)<\/p>/.test(xhtml)
+  );
+  check(
+    "kobo epub: single hard break kept, hugging whitespace dropped",
+    xhtml.includes("verse:<br/>line two<br/>line three")
+  );
+  check(
+    "kobo epub: heading trailing <br> dropped",
+    xhtml.includes("<h2>Section One</h2>")
+  );
+  check(
+    "kobo epub: list item <br> run collapses to one hard break",
+    xhtml.includes("<li>bullet one<br/>bullet one continued</li>")
+  );
+  check(
+    "kobo epub: list item trailing <br> dropped",
+    xhtml.includes("<li>bullet three with a trailing break</li>")
+  );
+  check(
+    "kobo epub: quote <br> run splits into paragraphs",
+    xhtml.includes("<blockquote><p>quoted first</p><p>quoted second</p></blockquote>")
+  );
+  check(
+    "kobo epub: no empty paragraphs",
+    !/<p>(?:\s|<br\/>)*<\/p>/.test(xhtml)
+  );
+  check(
+    "kobo epub: css declares text-indent: 0 (Kobo default indent)",
+    css.includes("text-indent: 0")
+  );
+  check(
+    "kobo epub: css leaves page margins to the device",
+    /body \{[^}]*margin: 0/.test(css)
+  );
+  check(
+    "kobo epub: css lets the long source URL wrap",
+    /p\.source \{[^}]*overflow-wrap: break-word/.test(css) &&
+      /p\.source \{[^}]*word-wrap: break-word/.test(css)
+  );
+
+  await XCONVERT.buildPdf(a);
+  const runNodes = (pdfContent || []).filter((n) => Array.isArray(n.text));
+  const allRuns = runNodes.flatMap((n) => n.text);
+  check(
+    "kobo pdf: no blank-line runs (no adjacent newline-only runs)",
+    !allRuns.some(
+      (r, i) => isBlankRun(r) && i > 0 && isBlankRun(allRuns[i - 1])
+    )
+  );
+  check(
+    "kobo pdf: no paragraph starts or ends on a blank line",
+    runNodes.every((n) => !isBlankRun(n.text[0]) && !isBlankRun(n.text[n.text.length - 1]))
+  );
+  check(
+    "kobo pdf: fake paragraph spacing becomes real blocks",
+    runNodes.some((n) => JSON.stringify(n.text) === JSON.stringify([{ text: "para one", fontSize: 11, lineHeight: 1.45 }])) &&
+      runNodes.some((n) => JSON.stringify(n.text) === JSON.stringify([{ text: "para two", fontSize: 11, lineHeight: 1.45 }]))
+  );
+  check(
+    "kobo pdf: no stray indent after a hard break",
+    allRuns.every(
+      (r, i) => i === 0 || !(typeof r.text === "string" && /^ /.test(r.text) && isBlankRun(allRuns[i - 1]))
+    )
   );
 }
 
