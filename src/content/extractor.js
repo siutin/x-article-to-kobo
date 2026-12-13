@@ -422,4 +422,124 @@
   function delay(ms) {
     return new Promise((res) => setTimeout(res, ms));
   }
+
+  // ---- Minimum-content heuristic (thin/gated pages) ---------------------------
+  //
+  // A gated page can still ship the article shell (canonical metas, title h1,
+  // a [data-article-body-html] hook holding only the free preview), so
+  // detection succeeds and extraction returns just the teaser — which used to
+  // convert into a near-empty EPUB/PDF with no warning. assessContent() runs
+  // on the extracted segments and rejects the export when the text volume is
+  // too small to be a real article.
+  //
+  // What counts as "content": plain words from text/heading/quote/list/code/
+  // math segments. Each image counts as IMAGE_WORD_EQUIVALENT words so an
+  // image-led short article is not falsely flagged (a gated shell shows its
+  // cover via og:image, which is never a segment).
+  //
+  // Rejection (ok=false, gated=true) fires on either signal, checked only
+  // below the MIN_CONTENT_WORDS comfort threshold:
+  //   1. Gating boilerplate — "sign up to keep reading"-style phrases in the
+  //      extracted text or the detected container. Wording is kept specific
+  //      (a phrase around read/reading) so an author's own "subscribe to my
+  //      newsletter" sign-off cannot trigger it.
+  //   2. Shell-heavy page — content so small (VERY_THIN_WORDS) that page
+  //      chrome (text outside the detected container) is both substantial
+  //      (MIN_BOILERPLATE_WORDS) and dwarfs it (BOILERPLATE_RATIO). This
+  //      catches gates whose teaser wording we do not know yet. A real
+  //      article body this short is implausible for the longform format.
+  // Everything else under the threshold — the borderline short article with
+  // no gating signals — is exported as-is: skipping a legitimate short
+  // article would be a worse failure than a short book.
+
+  const MIN_CONTENT_WORDS = 60;
+  const IMAGE_WORD_EQUIVALENT = 40;
+  const VERY_THIN_WORDS = 25;
+  const MIN_BOILERPLATE_WORDS = 150;
+  const BOILERPLATE_RATIO = 5;
+
+  const GATING_PATTERNS = [
+    /sign (?:up|in) to (?:keep )?read(?:ing)?/,
+    /log ?in to (?:keep )?read(?:ing)?/,
+    /subscribe to (?:keep )?read(?:ing)?/,
+    /create (?:an|your) (?:free )?account to (?:keep )?read/,
+    /to keep reading this (?:article|story|post)/,
+    /(?:unlock|read) the (?:rest|full) (?:of )?this (?:article|story|post)/,
+    /(?:available|exclusive) to (?:x|twitter) premium/,
+  ];
+
+  function segmentText(segment) {
+    switch (segment.type) {
+      case "text":
+      case "quote":
+      case "heading":
+        return stripTags(segment.html);
+      case "list":
+        return (segment.items || []).map(stripTags).join(" ");
+      case "code":
+        return segment.text || "";
+      case "math":
+        return segment.tex || "";
+      default:
+        return "";
+    }
+  }
+
+  function countWords(text) {
+    return String(text || "").split(/\s+/).filter(Boolean).length;
+  }
+
+  // Page text outside the detected container = shell/nav boilerplate.
+  function boilerplateWords(container) {
+    const body = document.body;
+    if (!body) return 0;
+    if (!container || !container.contains) return countWords(XATK.text(body));
+    // The container is a subtree of the body, so subtracting its text from
+    // the body's text is the boilerplate regardless of nesting depth.
+    return Math.max(
+      0,
+      countWords(XATK.text(body)) - countWords(XATK.text(container))
+    );
+  }
+
+  XATK.assessContent = function assessContent(segments, container) {
+    const verdict = { ok: true, gated: false, words: 0, boilerplate: 0 };
+    if (!Array.isArray(segments) || !segments.length) return verdict;
+
+    let words = 0;
+    const extractedTexts = [];
+    for (const s of segments) {
+      const text = segmentText(s);
+      if (s.type === "image") words += IMAGE_WORD_EQUIVALENT;
+      if (text) {
+        words += countWords(text);
+        extractedTexts.push(text);
+      }
+    }
+    verdict.words = words;
+    if (words >= MIN_CONTENT_WORDS) return verdict;
+
+    const containerText = container ? XATK.text(container) : "";
+    const haystack = normalizeForCompare(
+      extractedTexts.join("\n") + "\n" + containerText
+    );
+    if (GATING_PATTERNS.some((re) => re.test(haystack))) {
+      verdict.ok = false;
+      verdict.gated = true;
+      return verdict;
+    }
+
+    if (words < VERY_THIN_WORDS) {
+      const boilerplate = boilerplateWords(container);
+      verdict.boilerplate = boilerplate;
+      if (
+        boilerplate >= MIN_BOILERPLATE_WORDS &&
+        boilerplate >= words * BOILERPLATE_RATIO
+      ) {
+        verdict.ok = false;
+        verdict.gated = true;
+      }
+    }
+    return verdict;
+  };
 })();

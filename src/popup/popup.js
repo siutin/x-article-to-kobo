@@ -149,6 +149,8 @@
     "no-article": "no X article found on this page",
     "empty":
       "no article text found — if this article is behind a login, sign in to X, open the article, and try again",
+    "thin-content":
+      "almost no article text found — this page is likely paywalled or behind a login; sign in to X, open the article, and try again",
   };
 
   async function run(deliver) {

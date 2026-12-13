@@ -38,6 +38,13 @@
  *      fallback fires when the header cover is absent, a profile_images
  *      avatar is never used as cover, and a page with no og:image and no
  *      header img yields null without error.
+ *  13. Minimum-content heuristic (hardening item #16): a gated shell that
+ *      still ships [data-article-body-html] (gated-shell-fixture.html) is
+ *      rejected as thin-content through the real XATK_EXTRACT path, while
+ *      the full article fixtures, an image-led short article, and the
+ *      borderline-but-legitimate short article (short-article-fixture.html)
+ *      all pass; shell-heavy and phrase-based gates, plus the "subscribe to
+ *      my newsletter" false-positive guard, are covered synthetically.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -565,6 +572,172 @@ check(
     );
     void dom12d;
   }
+}
+
+// ---- 13. Minimum-content heuristic: gated shell vs. legitimate short article --
+
+{
+  // 13a. Gated shell: detection succeeds (the body hook renders), extraction
+  // returns only the teaser, and the heuristic must reject the export.
+  const dom13 = loadPage(
+    readFileSync(path.join(here, "gated-shell-fixture.html"), "utf8"),
+    "https://x.com/janedoe/article/777"
+  );
+  const d13 = XATK.detect();
+  check("gated shell: mode article + flavor semantic", d13.mode === "article" && d13.flavor === "semantic");
+  check("gated shell: title from header h1", d13.title === "My Gated Article");
+  const segs13 = XATK.extract(d13);
+  check(
+    "gated shell: extraction returns the teaser paragraphs",
+    segs13.length === 2 && segs13.every((s) => s.type === "text")
+  );
+  const a13 = XATK.assessContent(segs13, d13.container);
+  check("gated shell: assessContent rejects", a13.ok === false && a13.gated === true);
+  check("gated shell: below the content-word threshold", a13.words < 60);
+  void dom13;
+}
+
+// 13b. Wiring through the real content-script entry point: the popup-facing
+// XATK_EXTRACT response must carry the "thin-content" error code, and the
+// legitimate short article must come back ok.
+{
+  const realSetInterval = globalThis.setInterval;
+  const realChrome = globalThis.chrome;
+  globalThis.setInterval = () => 0; // main.js keeps an SPA poll alive otherwise
+  let onMessage = null;
+  globalThis.chrome = {
+    runtime: {
+      onMessage: { addListener: (fn) => (onMessage = fn) },
+      sendMessage: async () => {},
+    },
+  };
+  // Each fresh jsdom window starts with an empty XATK namespace; main.js
+  // captures it at load, so re-attach the populated one (its functions read
+  // window/document as globals, so they follow the loadPage swaps).
+  globalThis.window.XATK = XATK;
+  require_(path.join(here, "../src/content/main.js"));
+  globalThis.setInterval = realSetInterval;
+
+  const extractVia = () =>
+    new Promise((res) => onMessage({ type: "XATK_EXTRACT" }, null, res));
+
+  {
+    loadPage(
+      readFileSync(path.join(here, "gated-shell-fixture.html"), "utf8"),
+      "https://x.com/janedoe/article/777"
+    );
+    globalThis.window.XATK = XATK;
+    const res = await extractVia();
+    check(
+      "gated shell: XATK_EXTRACT reports thin-content",
+      res && res.ok === false && res.error === "thin-content"
+    );
+  }
+
+  {
+    loadPage(
+      readFileSync(path.join(here, "short-article-fixture.html"), "utf8"),
+      "https://x.com/janedoe/article/888"
+    );
+    globalThis.window.XATK = XATK;
+    const res = await extractVia();
+    check(
+      "short article: XATK_EXTRACT still exports",
+      !!(res && res.ok && res.article && res.article.segments.length)
+    );
+    const a13b = XATK.assessContent(res.article.segments, null);
+    check("short article: heuristic passes", a13b.ok === true && a13b.gated === false);
+    check("short article: legitimately under the 60-word threshold", a13b.words > 0 && a13b.words < 60);
+  }
+
+  globalThis.chrome = realChrome;
+}
+
+// 13c. The full (normal) article fixtures must never trigger the heuristic.
+{
+  loadPage(
+    readFileSync(path.join(here, "article-fixture.html"), "utf8"),
+    ARTICLE_URL
+  );
+  const dDraft = XATK.detect();
+  const aDraft = XATK.assessContent(XATK.extract(dDraft), dDraft.container);
+  check("normal article (draft): heuristic passes", aDraft.ok === true);
+
+  loadPage(
+    readFileSync(path.join(here, "semantic-fixture.html"), "utf8"),
+    ARTICLE_URL
+  );
+  const dSem = XATK.detect();
+  const aSem = XATK.assessContent(XATK.extract(dSem), dSem.container);
+  check("normal article (semantic): heuristic passes", aSem.ok === true);
+}
+
+// 13d. Synthetic edge cases of the heuristic itself.
+{
+  // Gate backstop with unknown teaser wording: page chrome dwarfs the body.
+  const navWords = Array.from({ length: 40 }, (_, i) => `Related article ${i} about reading`).join(" ");
+  const dom13d = loadPage(
+    `<!DOCTYPE html><html><body>
+      <nav>${navWords}</nav>
+      <div data-testid="twitterArticleReadView">
+        <div data-block="true"><span>The preview stops here.</span></div>
+      </div>
+    </body></html>`,
+    ARTICLE_URL
+  );
+  const d13d = XATK.detect();
+  const segs13d = XATK.extract(d13d);
+  const a13d = XATK.assessContent(segs13d, d13d.container);
+  check(
+    "thin: shell-heavy page rejected even without known phrases",
+    a13d.ok === false && a13d.gated === true && a13d.words < 25
+  );
+
+  // Image-led short article: one body image + a caption is legitimate
+  // content (the gated shell's cover is og:image, never a segment).
+  const dom13e = loadPage(
+    `<!DOCTYPE html><html><body><div data-testid="twitterArticleReadView">
+      <div data-testid="tweetPhoto"><img src="photo.png" alt=""></div>
+      <div data-block="true"><span>Photos from the trip last weekend.</span></div>
+    </div></body></html>`,
+    ARTICLE_URL
+  );
+  const d13e = XATK.detect();
+  const a13e = XATK.assessContent(XATK.extract(d13e), d13e.container);
+  check(
+    "thin: image-led short article is not flagged",
+    a13e.ok === true && a13e.words >= 25 && a13e.words < 60
+  );
+
+  // Gating phrase in an otherwise thin draft page rejects via the phrase rule.
+  const dom13f = loadPage(
+    `<!DOCTYPE html><html><body><div data-testid="twitterArticleReadView">
+      <div data-block="true"><span>Log in to keep reading this article.</span></div>
+    </div></body></html>`,
+    ARTICLE_URL
+  );
+  const d13f = XATK.detect();
+  const a13f = XATK.assessContent(XATK.extract(d13f), d13f.container);
+  check("thin: gating phrase rejects", a13f.ok === false && a13f.gated === true);
+
+  // The author's own sign-off must not look like a gate.
+  const dom13g = loadPage(
+    `<!DOCTYPE html><html><body><div data-testid="twitterArticleReadView">
+      <div data-block="true"><span>Subscribe to my newsletter for monthly updates.</span></div>
+    </div></body></html>`,
+    ARTICLE_URL
+  );
+  const d13g = XATK.detect();
+  const a13g = XATK.assessContent(XATK.extract(d13g), d13g.container);
+  check("thin: subscribe-to-newsletter sign-off passes", a13g.ok === true);
+
+  // Empty segments stay the "empty" error's job, not the heuristic's.
+  const a13h = XATK.assessContent([], null);
+  check("thin: empty segments left to the empty-error path", a13h.ok === true);
+  void dom13d;
+  void dom13e;
+  void dom13f;
+  void dom13g;
 }
 
 if (failed) {
