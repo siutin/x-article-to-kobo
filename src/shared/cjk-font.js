@@ -71,7 +71,7 @@
     const inBlob = hb.hb_blob_create(
       inPtr,
       src.length,
-      0, // HB_MEMORY_MODE_DUPLICATE
+      0, // HB_MEMORY_MODE_READONLY — blob borrows inPtr; destroyed before free
       0,
       0
     );

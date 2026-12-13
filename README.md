@@ -19,6 +19,10 @@ No build step, no backend, no tracking. Plain Manifest V3 JavaScript.
   navigation, clean stylesheet
 - **PDF** — selectable text (pdfmake): styled headings, code/quote blocks,
   embedded images, page numbers
+- **CJK font embedding** — articles containing non-Latin text (zh/ja/ko)
+  embed a runtime-subsetted Noto Sans CJK (~100 KB, HarfBuzz wasm) so the
+  output renders on devices without CJK system fonts; `dc:language` and
+  `xml:lang` follow the dominant script
 - **Two delivery options**
   - **Download** — saves locally via `chrome.downloads`, zero setup
   - **To Drive** — uploads to your configured Drive folder with a real
@@ -80,8 +84,11 @@ x.com article page
   `detector.js` so a future X redesign is a one-file patch.
 - `src/shared/convert.js` — segment → EPUB/PDF converters (no chrome APIs,
   testable in isolation)
+- `src/shared/cjk-font.js` — fetches/caches the Noto CJK coverage font and
+  subsets it via vendored `harfbuzz-subset.wasm`
 - `src/popup/`, `src/options/` — UI
-- `vendor/` — vendored `jszip`, `pdfmake`, `vfs_fonts` (no bundler needed)
+- `vendor/` — vendored `jszip`, `pdfmake`, `vfs_fonts`, `harfbuzz-subset.wasm`
+  (no bundler needed)
 - `test/` — DOM fixture exercising the extraction pipeline
 
 ## Develop
