@@ -23,12 +23,14 @@
   // pdfmake's TTF Roboto carries Latin/Greek/Cyrillic, while Noto CJK has no
   // Arabic/Indic/emoji glyphs (an embedded "subset" would be pure dead weight).
   //   U+1100–11FF  Hangul jamo               U+3130–318F  compat. jamo
+  //   U+AC00–D7AF  Hangul syllables (Korean)
   //   U+3000–30FF  CJK punctuation + kana    U+FF01–FF9F  full/halfwidth forms
   //   U+3400–4DBF  Han Ext-A                 U+4E00–9FFF  Han
   //   U+F900–FAFF  CJK compat. ideographs    U+20000–2FA1F  Han Ext-B..F
   const CJK_RANGES =
     "\u1100-\u11FF\u3130-\u318F\u3000-\u30FF" +
     "\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF" +
+    "\uAC00-\uD7AF" +
     "\uFF01-\uFF9F\u{20000}-\u{2FA1F}";
   const CJK_RE = new RegExp(`[${CJK_RANGES}]`, "u");
   XC.needsCjkFont = (s) => CJK_RE.test(String(s));

@@ -640,6 +640,7 @@ const allStringRuns = (nodes, out = []) => {
     ["中文测试", true],
     ["ひらがなカタカナ", true],
     ["한글 \u1100\u1161 jamo", true], // jamo + syllables
+    ["한국어", true], // precomposed hangul syllables only
     ["\u3400\u34A6 Ext-A han", true],
     ["\uFF21\uFF32 fullwidth", true],
     ["\u3002\u300C CJK punctuation", true],
