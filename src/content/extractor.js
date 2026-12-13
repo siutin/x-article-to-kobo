@@ -357,29 +357,124 @@
 
   // Merge successive views of a virtualized article. X may unmount blocks as
   // the user scrolls, so extracting only after the sweep can omit its start.
+  //
+  // Boundary alignment runs in two passes:
+  //   1. exact — segment keys (JSON) must match verbatim;
+  //   2. fuzzy — the same logical block whose volatile details X rewrote
+  //      between captures (image query params/alt, resolved link hrefs,
+  //      whitespace/case) still counts as the same block.
+  // The fuzzy pass only runs when exact alignment fails, and it never drops
+  // unmatched segments: whatever does not align is concatenated, which is the
+  // historical (safe) fallback.
   function mergeSnapshots(existing, next) {
     if (!next.length) return existing;
     if (!existing.length) return next;
     const oldKeys = existing.map((s) => JSON.stringify(s));
     const newKeys = next.map((s) => JSON.stringify(s));
-    const contains = (haystack, needle) => {
+    const same = (a, b) => a === b;
+    const contains = (haystack, needle, eq) => {
       for (let i = 0; i <= haystack.length - needle.length; i++) {
-        if (needle.every((key, j) => haystack[i + j] === key)) return true;
+        if (needle.every((key, j) => eq(haystack[i + j], key))) return true;
       }
       return false;
     };
-    if (contains(newKeys, oldKeys)) return next;
-    if (contains(oldKeys, newKeys)) return existing;
-    for (let n = Math.min(oldKeys.length, newKeys.length); n > 0; n--) {
-      if (oldKeys.slice(-n).every((key, i) => key === newKeys[i])) {
-        return existing.concat(next.slice(n));
+    // Longest suffix of `a` that pairwise-equals a prefix of `b`.
+    const boundaryOverlap = (a, b, eq) => {
+      for (let n = Math.min(a.length, b.length); n > 0; n--) {
+        let aligned = true;
+        for (let i = 0; i < n; i++) {
+          if (!eq(a[a.length - n + i], b[i])) {
+            aligned = false;
+            break;
+          }
+        }
+        if (aligned) return n;
       }
+      return 0;
+    };
+
+    // Pass 1: exact keys (the previously-working behavior, unchanged).
+    if (contains(newKeys, oldKeys, same)) return next;
+    if (contains(oldKeys, newKeys, same)) return existing;
+    const exactOverlap = boundaryOverlap(oldKeys, newKeys, same);
+    if (exactOverlap > 0) return existing.concat(next.slice(exactOverlap));
+
+    // Pass 2: fuzzy keys. The overlap region must be emitted exactly once,
+    // keeping the newer capture's rendering of shared blocks.
+    if (contains(next, existing, fuzzySegEqual)) return next;
+    if (contains(existing, next, fuzzySegEqual)) return existing;
+    const fuzzyOverlap = boundaryOverlap(existing, next, fuzzySegEqual);
+    if (fuzzyOverlap > 0) {
+      return existing
+        .slice(0, existing.length - fuzzyOverlap)
+        .concat(next);
     }
     return existing.concat(next);
   }
 
+  // Volatile-detail-insensitive comparison for one pair of segments. Two
+  // segments are the same logical block when their stable core matches even
+  // if X rewrote volatile parts between captures (whitespace/case, link
+  // hrefs resolved late, image query params or alt filled in later).
+  function fuzzySegEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.type !== b.type) return false;
+    const normText = (s) => normalizeForCompare(String(s || ""));
+    // Case-preserving variant for verbatim content (code, TeX): collapsing
+    // whitespace is safe there, lowercasing is not ("\\Pi" != "\\pi").
+    const flat = (s) => String(s || "").replace(/\s+/g, " ").trim();
+    switch (a.type) {
+      case "image": {
+        const pa = imageUrlPath(a.src);
+        return !!pa && pa === imageUrlPath(b.src);
+      }
+      case "heading":
+        return (
+          a.level === b.level &&
+          normText(stripTags(a.html)) === normText(stripTags(b.html))
+        );
+      case "quote":
+      case "text":
+        return normText(stripTags(a.html)) === normText(stripTags(b.html));
+      case "code":
+        return (
+          (a.language || "") === (b.language || "") &&
+          flat(a.text) === flat(b.text)
+        );
+      case "math":
+        return a.display === b.display && flat(a.tex) === flat(b.tex);
+      case "list":
+        return (
+          a.ordered === b.ordered &&
+          a.items.length === b.items.length &&
+          a.items.every(
+            (item, i) =>
+              normText(stripTags(item)) === normText(stripTags(b.items[i]))
+          )
+        );
+      case "separator":
+        return true;
+      default:
+        return JSON.stringify(a) === JSON.stringify(b);
+    }
+  }
+
+  // Path-only identity for image sources: X may rewrite query params
+  // (?name=, ?format=) between captures without changing the media itself.
+  function imageUrlPath(src) {
+    const s = String(src || "");
+    if (!s) return "";
+    try {
+      return new URL(s).pathname;
+    } catch (_) {
+      return s.split("?")[0];
+    }
+  }
+
   // Capture each viewport before X can unmount it. A tall article is swept
   // even when it has no images; otherwise text-only articles can be truncated.
+  // mergeSnapshots is exposed alongside it for regression tests.
+  XATK.mergeSnapshots = mergeSnapshots;
   XATK.extractComplete = async function extractComplete(detection) {
     if (!detection || detection.mode !== "article") return XATK.extract(detection);
     const scope =
