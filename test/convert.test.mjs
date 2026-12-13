@@ -50,6 +50,16 @@ globalThis.pdfMake = require_(path.join(here, "../vendor/pdfmake.min.js"));
 globalThis.pdfMake.addVirtualFileSystem(
   require_(path.join(here, "../vendor/vfs_fonts.js"))
 );
+// vfs_fonts.js declares a top-level `var vfs` in the offscreen page's classic
+// scripts — a real global there. Mirror it so convert.js sees the same vfs.
+globalThis.vfs = require_(path.join(here, "../vendor/vfs_fonts.js"));
+// cjk-font.js registers XCONVERT.needsCjkFont/getCjkFont — loaded before
+// convert.js exactly like offscreen.html does. The vendored hb-subset wasm
+// is injected so the real subsetting path runs without chrome.runtime.
+globalThis.XCJK_WASM_BYTES = readFileSync(
+  path.join(here, "../vendor/harfbuzz-subset.wasm")
+);
+require_(path.join(here, "../src/shared/cjk-font.js"));
 require_(path.join(here, "../src/shared/convert.js"));
 
 // ---- browser primitives ----------------------------------------------------
@@ -130,12 +140,29 @@ const FIXTURES = {
   "photo.png": { mime: "image/png", bytes: readFileSync(path.join(here, "photo.png")) },
   // Downloads fine, but is not a decodable image (corrupt-cover variant).
   "corrupt-cover.png": { mime: "image/png", bytes: Buffer.from("definitely not a PNG") },
+  // Real coverage font for the CJK path: a committed NotoSansCJK subset
+  // (ASCII + a spread of han/kana/hangul/CJK punctuation) standing in for
+  // the 16 MB jsdelivr download. exercises the real hb-subset wasm path.
+  "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf": {
+    mime: "font/otf",
+    bytes: readFileSync(path.join(here, "cjk-fixture.otf")),
+  },
 };
 
 globalThis.fetch = async (url) => {
-  const f = FIXTURES[String(url)];
+  const key = typeof url === "string" ? url : String(url.url || url);
+  const f = FIXTURES[key];
   if (!f) return { ok: false, status: 404, blob: async () => null };
-  return { ok: true, status: 200, blob: async () => new Blob([f.bytes], { type: f.mime }) };
+  const ab = f.bytes.buffer.slice(
+    f.bytes.byteOffset,
+    f.bytes.byteOffset + f.bytes.byteLength
+  );
+  return {
+    ok: true,
+    status: 200,
+    blob: async () => new Blob([f.bytes], { type: f.mime }),
+    arrayBuffer: async () => ab,
+  };
 };
 
 // Capture every pdfmake document definition so tests can inspect the content
@@ -482,6 +509,119 @@ const isBlankRun = (r) => typeof r.text === "string" && /^\s*$/.test(r.text);
     "pdf hygiene: blank quote dropped",
     !(pdfContent || []).some((n) => n.table) // the only table would be the quote
   );
+}
+
+// ---- 7. CJK: font embed, dc:language, xml:lang -------------------------------
+
+// (kobo item #12 — Chinese article on a Kobo without CJK system fonts showed
+// tofu; the fix embeds a subsetted font, derives dc:language from the
+// dominant script, and mirrors it as xml:lang on the xhtml roots.)
+
+const opfLang = (opf) => (opf.match(/<dc:language>([^<]+)<\/dc:language>/) || [])[1];
+
+// Every docDefinition node carrying a plain-string text run, nested deeply.
+const allStringRuns = (nodes, out = []) => {
+  for (const n of Array.isArray(nodes) ? nodes : [nodes]) {
+    if (n == null || typeof n !== "object") continue;
+    if (typeof n.text === "string") out.push(n);
+    for (const v of Object.values(n)) allStringRuns(v, out);
+  }
+  return out;
+};
+
+{
+  // Full CJK path: real cjk-font.js + vendored hb-subset wasm subset the
+  // committed fixture font to the article's codepoints, and the EPUB
+  // packages it with a per-glyph fallback @font-face.
+  const a = article({
+    title: "中文测试",
+    segments: [
+      { type: "text", html: "这是一段<b>中文</b>测试文本。" },
+      { type: "heading", level: 2, html: "小标题" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  const nav = await zip.file("OEBPS/nav.xhtml").async("string");
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  const css = await zip.file("OEBPS/style.css").async("string");
+  const font = zip.file("OEBPS/fonts/cjk.otf");
+
+  check("cjk epub: content text is valid UTF-8", xhtml.includes("这是一段"));
+  check("cjk epub: fonts/cjk.otf packaged non-empty", font != null && (await font.async("uint8array")).length > 1000);
+  check("cjk epub: font in manifest as font/otf", /<item id="font-cjk" href="fonts\/cjk\.otf" media-type="font\/otf"\/>/.test(opf));
+  check("cjk epub: @font-face declared", css.includes('@font-face { font-family: "XATK CJK"'));
+  check("cjk epub: body font stack falls back to XATK CJK", css.includes('Georgia, "Times New Roman", "XATK CJK", serif'));
+  check("cjk epub: heading stack includes XATK CJK", css.includes('Helvetica, Arial, "XATK CJK", sans-serif'));
+  check("cjk epub: dc:language is zh", opfLang(opf) === "zh");
+  check("cjk epub: content root carries xml:lang/lang", /<html [^>]*xml:lang="zh" lang="zh"/.test(xhtml));
+  check("cjk epub: nav root carries xml:lang/lang", /<html [^>]*xml:lang="zh" lang="zh"/.test(nav));
+
+  // PDF: runs with CJK text are routed wholesale to the embedded font
+  // (pdfmake has no per-glyph fallback; the font carries latin glyphs too).
+  await XCONVERT.buildPdf(a);
+  const cjkRuns = allStringRuns(pdfContent || []).filter((n) => XCONVERT.needsCjkFont(n.text));
+  check("cjk pdf: vfs carries the subset font", (globalThis.vfs || {})["xatk-cjk.otf"] != null);
+  check("cjk pdf: CJK runs routed to XATKCJK", cjkRuns.length > 0 && cjkRuns.every((n) => n.font === "XATKCJK"));
+  check("cjk pdf: latin runs keep the default font", cjkRuns.length > 0 && allStringRuns(pdfContent || []).every((n) => !XCONVERT.needsCjkFont(n.text) || n.font === "XATKCJK"));
+  delete (globalThis.vfs || {})["xatk-cjk.otf"];
+}
+
+{
+  // Language detection drives dc:language/xml:lang (Kobo keys CJK
+  // line-breaking off it): japanese (kana), korean (hangul), english.
+  const cases = [
+    ["日本語のテキスト", "ja"],
+    ["한국어 텍스트", "ko"],
+    ["plain english text", "en"],
+    // han below the kana 20% threshold still reads as zh when no kana: pure han
+    ["汉字与 English mixed", "zh"],
+  ];
+  for (const [text, want] of cases) {
+    const a = article({ segments: [{ type: "text", html: text }] });
+    const { blob } = await XCONVERT.buildEpub(a);
+    const zip = await unzip(blob);
+    const opf = await zip.file("OEBPS/content.opf").async("string");
+    const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+    check(`cjk lang: "${text.slice(0, 8)}" -> ${want}`, opfLang(opf) === want && xhtml.includes(`xml:lang="${want}"`));
+  }
+}
+
+{
+  // Graceful degradation: font fetch/subset failure must not break the
+  // export — same output as before the fix, minus the font.
+  const realGetCjkFont = XCONVERT.getCjkFont;
+  XCONVERT.getCjkFont = async () => null;
+  try {
+    const a = article({
+      title: "中文测试",
+      segments: [{ type: "text", html: "这是一段中文测试文本。" }],
+    });
+    const { blob } = await XCONVERT.buildEpub(a);
+    const zip = await unzip(blob);
+    const css = await zip.file("OEBPS/style.css").async("string");
+    const opf = await zip.file("OEBPS/content.opf").async("string");
+    check("cjk degraded: no font packaged", zip.file("OEBPS/fonts/cjk.otf") == null);
+    check("cjk degraded: no font manifest item", !opf.includes("font-cjk"));
+    check("cjk degraded: no @font-face", !css.includes("@font-face"));
+    check("cjk degraded: text survives", css.includes("Georgia"));
+    check("cjk degraded: dc:language still zh", opfLang(opf) === "zh");
+  } finally {
+    XCONVERT.getCjkFont = realGetCjkFont;
+  }
+}
+
+{
+  // English-only articles must not get a font at all (previous behavior).
+  const a = article({ segments: [{ type: "text", html: "plain english" }] });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const css = await zip.file("OEBPS/style.css").async("string");
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  check("latin epub: no font packaged", zip.file("OEBPS/fonts/cjk.otf") == null);
+  check("latin epub: no @font-face", !css.includes("@font-face"));
+  check("latin epub: dc:language is en", opfLang(opf) === "en");
 }
 
 if (failed) {

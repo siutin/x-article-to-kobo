@@ -34,8 +34,12 @@
     "*://x.com/*",
     "*://twitter.com/*",
     "*://pbs.twimg.com/*",
-    "https://www.googleapis.com/*"
+    "https://www.googleapis.com/*",
+    "https://cdn.jsdelivr.net/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "content_scripts": [
     {
       "matches": ["*://x.com/*", "*://twitter.com/*"],

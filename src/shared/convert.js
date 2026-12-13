@@ -370,9 +370,12 @@ hr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }
   </spine>
 </package>`;
 
+    // xml:lang on the roots mirrors dc:language — reading systems key
+    // font/shaping decisions off the document language too.
+    const lang = detectLang(article);
     const contentXhtml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${lang}" lang="${lang}">
 <head>
   <title>${esc(article.title)}</title>
   <link rel="stylesheet" type="text/css" href="style.css"/>
@@ -388,7 +391,7 @@ ${body}
 
     const navXhtml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${lang}" lang="${lang}">
 <head><title>${esc(article.title)}</title></head>
 <body><nav epub:type="toc"><ol><li><a href="content.xhtml">${esc(article.title)}</a></li></ol></nav></body>
 </html>`;
@@ -676,9 +679,27 @@ ${body}
     if (XC.needsCjkFont(allText)) {
       try {
         const font = await XC.getCjkFont(allText);
-        if (font) {
-          pdfMake.vfs["xatk-cjk.otf"] = u8ToB64(font);
-          pdfMake.fonts = Object.assign(pdfMake.fonts || {}, {
+        // vfs_fonts.js declares a top-level `var vfs` (a real global in the
+        // offscreen's classic scripts) and registers it via
+        // addVirtualFileSystem — mutating that object is how a new font file
+        // reaches pdfkit. pdfMake.vfs covers manual-vfs setups; when neither
+        // is exposed, a created document holds the module-internal vfs by
+        // reference (this pdfmake keeps it private otherwise).
+        const vfs =
+          globalThis.vfs ||
+          globalThis.pdfMake.vfs ||
+          (pdfMake.createPdf({}) || {}).vfs;
+        if (font && vfs) {
+          vfs["xatk-cjk.otf"] = u8ToB64(font);
+          // addFonts installs an override font map that REPLACES pdfmake's
+          // built-in Roboto map, so Roboto must be re-declared alongside.
+          pdfMake.addFonts({
+            Roboto: {
+              normal: "Roboto-Regular.ttf",
+              bold: "Roboto-Medium.ttf",
+              italics: "Roboto-Italic.ttf",
+              bolditalics: "Roboto-MediumItalic.ttf",
+            },
             XATKCJK: {
               normal: "xatk-cjk.otf",
               bold: "xatk-cjk.otf",
