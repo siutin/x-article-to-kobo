@@ -38,7 +38,15 @@
  *      fallback fires when the header cover is absent, a profile_images
  *      avatar is never used as cover, and a page with no og:image and no
  *      header img yields null without error.
- *  13. Minimum-content heuristic (hardening item #16): a gated shell that
+ *  13. Snapshot-merge boundary alignment (mergeSnapshots): exact overlap
+ *      still merges as before, a fuzzy boundary — the same block whose
+ *      volatile details X rewrote between captures (image query params/
+ *      alt, resolved link hrefs, whitespace/case) — is emitted once with
+ *      the newer rendering instead of duplicating everything from the
+ *      seam onward, distinct code blocks are never fuzzy-collapsed,
+ *      unrelated snapshots still concatenate without loss, and a single
+ *      snapshot passes through untouched.
+ *  14. Minimum-content heuristic (hardening item #16): a gated shell that
  *      still ships [data-article-body-html] (gated-shell-fixture.html) is
  *      rejected as thin-content through the real XATK_EXTRACT path, while
  *      the full article fixtures, an image-led short article, and the
@@ -574,10 +582,156 @@ check(
   }
 }
 
-// ---- 13. Minimum-content heuristic: gated shell vs. legitimate short article --
+// ---- 13. Snapshot merge: fuzzy-boundary duplication regression ---------------
 
 {
-  // 13a. Gated shell: detection succeeds (the body hook renders), extraction
+  const P = (n) => ({ type: "text", html: `Paragraph ${n} of the article.` });
+  const IMG = (src, alt) => ({ type: "image", src, alt: alt || "" });
+  const segText = (s) => {
+    switch (s.type) {
+      case "text":
+      case "heading":
+      case "quote":
+        return s.html;
+      case "code":
+        return s.language + " " + s.text;
+      case "math":
+        return s.tex;
+      case "list":
+        return s.items.join(" ");
+      case "image":
+        return s.src + " " + s.alt;
+      default:
+        return JSON.stringify(s);
+    }
+  };
+  const htmls = (segs) => segs.map((s) => s.html);
+  const countOf = (segs, needle) =>
+    segs.filter((s) => segText(s).includes(needle)).length;
+
+  // Single-snapshot passthrough: no merge work at all.
+  const solo = [P(1), P(2)];
+  check("merge: empty existing passes next through untouched",
+    XATK.mergeSnapshots([], solo) === solo);
+  check("merge: empty next keeps existing untouched",
+    XATK.mergeSnapshots(solo, []) === solo);
+
+  // Exact overlap (the already-working case must stay green).
+  const exactMerged = XATK.mergeSnapshots(
+    [P(1), P(2), P(3)],
+    [P(3), P(4)]
+  );
+  check(
+    "merge: exact suffix overlap emits the seam once",
+    JSON.stringify(htmls(exactMerged)) === JSON.stringify([
+      "Paragraph 1 of the article.",
+      "Paragraph 2 of the article.",
+      "Paragraph 3 of the article.",
+      "Paragraph 4 of the article.",
+    ])
+  );
+  const superset = [P(1), P(2), P(3), P(4)];
+  check("merge: next superset of existing wins (exact)",
+    XATK.mergeSnapshots([P(1), P(2)], superset) === superset);
+  check("merge: existing superset of next wins (exact)",
+    XATK.mergeSnapshots(superset, [P(2)]) === superset);
+  // Repeated identical paragraphs must align at the longest boundary,
+  // never the shortest.
+  const AB = () => [P(1), P(2), P(1), P(2)];
+  const repeatMerged = XATK.mergeSnapshots(AB(), [P(1), P(2), P(9)]);
+  check(
+    "merge: repeated paragraphs align at the longest boundary",
+    htmls(repeatMerged).join("|") ===
+      [P(1), P(2), P(1), P(2), P(9)].map((s) => s.html).join("|")
+  );
+
+  // Fuzzy overlap that previously duplicated the whole second window:
+  // the boundary image's query params were rewritten between captures
+  // (?format= added), so no exact key aligned and everything from the
+  // seam onward was appended a second time.
+  const fuzzyMerged = XATK.mergeSnapshots(
+    [P(1), P(2), P(3), IMG("https://pbs.twimg.com/media/photo9.jpg")],
+    [P(3), IMG("https://pbs.twimg.com/media/photo9.jpg?format=jpg"), P(4)]
+  );
+  check(
+    "merge: fuzzy image overlap emits the seam once",
+    fuzzyMerged.length === 5 &&
+      fuzzyMerged.filter((s) => s.type === "image").length === 1
+  );
+  check(
+    "merge: fuzzy image overlap keeps the newer capture's src",
+    fuzzyMerged[3].src === "https://pbs.twimg.com/media/photo9.jpg?format=jpg"
+  );
+  check(
+    "merge: fuzzy image overlap loses no block",
+    countOf(fuzzyMerged, "Paragraph 1") === 1 &&
+      countOf(fuzzyMerged, "Paragraph 2") === 1 &&
+      countOf(fuzzyMerged, "Paragraph 3") === 1 &&
+      countOf(fuzzyMerged, "Paragraph 4") === 1
+  );
+
+  // Fuzzy containment: the later capture superset with rewritten details
+  // subsumes the earlier one instead of stacking on top of it.
+  const fuzzyContainMerged = XATK.mergeSnapshots(
+    [P(1), IMG("https://pbs.twimg.com/media/p.jpg", "")],
+    [P(1), IMG("https://pbs.twimg.com/media/p.jpg?name=orig", "A chart"), P(2)]
+  );
+  check(
+    "merge: fuzzy containment prefers the newer superset",
+    fuzzyContainMerged.length === 3 &&
+      fuzzyContainMerged[1].alt === "A chart"
+  );
+
+  // Fuzzy overlap where the content legitimately differs between
+  // snapshots: X resolved the t.co wrapper to the real href after the
+  // first capture, and filled the image alt in later. Visible text is
+  // identical, so the block is emitted once — with the newer rendering.
+  const linkMerged = XATK.mergeSnapshots(
+    [P(1), { type: "text", html: '<a href="https://t.co/AbCdEf">blog.example/post</a>' }],
+    [{ type: "text", html: '<a href="https://blog.example/post">blog.example/post</a>' }, P(2)]
+  );
+  check(
+    "merge: late-resolved href emits the block once with the new href",
+    linkMerged.length === 3 &&
+      linkMerged[1].html ===
+        '<a href="https://blog.example/post">blog.example/post</a>'
+  );
+  const altMerged = XATK.mergeSnapshots(
+    [P(1), IMG("https://pbs.twimg.com/media/photo2.jpg", "")],
+    [IMG("https://pbs.twimg.com/media/photo2.jpg", "A tiny test image"), P(2)]
+  );
+  check(
+    "merge: alt filled in later emits the block once with the new alt",
+    altMerged.length === 3 &&
+      altMerged[1].alt === "A tiny test image"
+  );
+
+  // The fix must not over-merge: distinct code bodies (case-sensitive,
+  // verbatim) are never fuzzy-collapsed, and completely unrelated
+  // snapshots still concatenate without dropping anything.
+  const codeMerged = XATK.mergeSnapshots(
+    [{ type: "code", language: "python", text: "x = 1" }],
+    [{ type: "code", language: "python", text: "x = 2" }, P(9)]
+  );
+  check(
+    "merge: distinct code blocks are never fuzzy-collapsed",
+    codeMerged.length === 3 &&
+      codeMerged[0].text === "x = 1" &&
+      codeMerged[1].text === "x = 2"
+  );
+  const unrelated = XATK.mergeSnapshots([P(1), P(2)], [P(5), P(6)]);
+  check(
+    "merge: unrelated snapshots concatenate without loss",
+    htmls(unrelated).length === 4 &&
+      countOf(unrelated, "Paragraph 5") === 1 &&
+      countOf(unrelated, "Paragraph 6") === 1
+  );
+}
+
+// ---- 14. Minimum-content heuristic: gated shell vs. legitimate short article --
+
+{
+  // 14a. Gated shell: detection succeeds (the body hook renders), extraction
   // returns only the teaser, and the heuristic must reject the export.
   const dom13 = loadPage(
     readFileSync(path.join(here, "gated-shell-fixture.html"), "utf8"),
@@ -597,7 +751,7 @@ check(
   void dom13;
 }
 
-// 13b. Wiring through the real content-script entry point: the popup-facing
+// 14b. Wiring through the real content-script entry point: the popup-facing
 // XATK_EXTRACT response must carry the "thin-content" error code, and the
 // legitimate short article must come back ok.
 {
@@ -653,7 +807,7 @@ check(
   globalThis.chrome = realChrome;
 }
 
-// 13c. The full (normal) article fixtures must never trigger the heuristic.
+// 14c. The full (normal) article fixtures must never trigger the heuristic.
 {
   loadPage(
     readFileSync(path.join(here, "article-fixture.html"), "utf8"),
@@ -672,7 +826,7 @@ check(
   check("normal article (semantic): heuristic passes", aSem.ok === true);
 }
 
-// 13d. Synthetic edge cases of the heuristic itself.
+// 14d. Synthetic edge cases of the heuristic itself.
 {
   // Gate backstop with unknown teaser wording: page chrome dwarfs the body.
   const navWords = Array.from({ length: 40 }, (_, i) => `Related article ${i} about reading`).join(" ");
