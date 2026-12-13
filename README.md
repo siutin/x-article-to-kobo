@@ -19,10 +19,11 @@ No build step, no backend, no tracking. Plain Manifest V3 JavaScript.
   navigation, clean stylesheet
 - **PDF** — selectable text (pdfmake): styled headings, code/quote blocks,
   embedded images, page numbers
-- **CJK font embedding** — articles containing non-Latin text (zh/ja/ko)
-  embed a runtime-subsetted Noto Sans CJK (~100 KB, HarfBuzz wasm) so the
-  output renders on devices without CJK system fonts; `dc:language` and
-  `xml:lang` follow the dominant script
+- **CJK font embedding** — articles containing CJK text (zh/ja/ko) embed a
+  runtime-subsetted Noto Sans CJK (~100 KB, HarfBuzz wasm) so the output
+  renders on devices without CJK system fonts; `dc:language` and `xml:lang`
+  follow the dominant script. Other non-Latin scripts (Cyrillic, Arabic, …)
+  are left to the reader's own font fallback — no CJK font is downloaded.
 - **Two delivery options**
   - **Download** — saves locally via `chrome.downloads`, zero setup
   - **To Drive** — uploads to your configured Drive folder with a real
@@ -125,3 +126,9 @@ Then edit, hit **reload** on `chrome://extensions`, refresh the article page.
 Content-script detection/extraction adapted from
 [everettjf/x-article-export-pdf](https://github.com/everettjf/x-article-export-pdf)
 (MIT License).
+
+Subsets of [Noto Sans CJK](https://github.com/notofonts/noto-cjk)
+(SimplifiedChinese, SIL Open Font License 1.1) are embedded at export time;
+glyph shaping/subsetting uses the vendored
+[HarfBuzz](https://github.com/harfbuzz/harfbuzz) `hb-subset` wasm build
+(MIT-style license).

@@ -29,12 +29,16 @@
  *      hard break dropped, single hard breaks preserved; the stylesheet
  *      declares text-indent: 0, leaves page margins to the device, and lets
  *      the long source URL wrap.
- * kobo-rendering-salvage (PR #6 intent surviving PR #5):
  *   6. Blank text/heading/quote segments and blank list items never reach
  *      either output (on the PDF they rendered as blank bullet items, quote
  *      tables, and heading gaps); real hard breaks survive. The EPUB
  *      stylesheet carries no background fills (they dither to gray slabs on
  *      e-ink); pre/hr borders are dark enough to remain the visual cue.
+ * rendering cosmetics round (item #15):
+ *   8. CJK-only font trigger (no font for Cyrillic/emoji), detectLang range
+ *      gaps (Han Ext-A, hangul jamo), quote runs flowing as one block, e-ink
+ *      contrast (no light grays/blue accents), and the PDF header URL
+ *      wrapping long unbreakable runs (locked in at stream level).
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -142,8 +146,9 @@ const FIXTURES = {
   "corrupt-cover.png": { mime: "image/png", bytes: Buffer.from("definitely not a PNG") },
   // Real coverage font for the CJK path: a committed NotoSansCJK subset
   // (ASCII + a spread of han/kana/hangul/CJK punctuation) standing in for
-  // the 16 MB jsdelivr download. exercises the real hb-subset wasm path.
-  "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf": {
+  // the ~16 MB jsdelivr download. exercises the real hb-subset wasm path.
+  // Must mirror CJK_FONT_URL in src/shared/cjk-font.js (pinned release tag).
+  "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf": {
     mime: "font/otf",
     bytes: readFileSync(path.join(here, "cjk-fixture.otf")),
   },
@@ -622,6 +627,215 @@ const allStringRuns = (nodes, out = []) => {
   check("latin epub: no font packaged", zip.file("OEBPS/fonts/cjk.otf") == null);
   check("latin epub: no @font-face", !css.includes("@font-face"));
   check("latin epub: dc:language is en", opfLang(opf) === "en");
+}
+
+// ---- 8. Rendering cosmetics round (item #15) ---------------------------------
+
+{
+  // Font trigger restricted to actual CJK ranges: non-CJK non-WinAnsi scripts
+  // (Cyrillic, Arabic, Devanagari, emoji) used to pull the ~16 MB Noto
+  // download and embed a subset with no useful glyphs.
+  const cases = [
+    // [text, should trigger]
+    ["中文测试", true],
+    ["ひらがなカタカナ", true],
+    ["한글 \u1100\u1161 jamo", true], // jamo + syllables
+    ["한국어", true], // precomposed hangul syllables only
+    ["\u3400\u34A6 Ext-A han", true],
+    ["\uFF21\uFF32 fullwidth", true],
+    ["\u3002\u300C CJK punctuation", true],
+    ["\uF900\uF901 compat ideographs", true],
+    ["Привет мир", false],
+    ["مرحبا بالعالم", false],
+    ["नमस्ते दुनिया", false],
+    ["hello \u{1F600} emoji", false],
+    ["café — em dash «»", false],
+  ];
+  for (const [text, want] of cases) {
+    check(
+      `trigger: "${text.slice(0, 10)}" -> ${want}`,
+      XCONVERT.needsCjkFont(text) === want
+    );
+  }
+
+  // End to end: a Cyrillic article must not package a font at all.
+  const a = article({
+    title: "Тест",
+    segments: [{ type: "text", html: "Привет мир — эмодзи \u{1F600}" }],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  check("trigger: cyrillic article packages no font", zip.file("OEBPS/fonts/cjk.otf") == null);
+  check("trigger: cyrillic article has no @font-face", !(await zip.file("OEBPS/style.css").async("string")).includes("@font-face"));
+}
+
+{
+  // detectLang range gaps: Han Ext-A and hangul jamo (before: "en").
+  const cases = [
+    ["\u3400\u34A6 只有扩展A汉字", "zh"],
+    ["\u1100\u1161\uC548\uB155 jamo + syllables", "ko"],
+  ];
+  for (const [text, want] of cases) {
+    const a = article({ segments: [{ type: "text", html: text }] });
+    const { blob } = await XCONVERT.buildEpub(a);
+    const zip = await unzip(blob);
+    const opf = await zip.file("OEBPS/content.opf").async("string");
+    check(`cjk lang: ext ranges -> ${want}`, opfLang(opf) === want);
+  }
+}
+
+{
+  // Quote runs: Draft.js emits one <blockquote> per source line, so adjacent
+  // quote segments must flow as ONE blockquote (EPUB) / ONE quote cell with a
+  // paragraph stack (PDF) — not as separate bordered blocks with gaps.
+  const a = article({
+    segments: [
+      { type: "quote", html: "quoted line one" },
+      { type: "quote", html: "quoted line two" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const xhtml = await zip.file("OEBPS/content.xhtml").async("string");
+  const bqs = xhtml.match(/<blockquote>[\s\S]*?<\/blockquote>/g) || [];
+  check("quote run: exactly one blockquote", bqs.length === 1);
+  check(
+    "quote run: both lines flow inside it as paragraphs",
+    bqs[0] === "<blockquote><p>quoted line one</p><p>quoted line two</p></blockquote>"
+  );
+
+  await XCONVERT.buildPdf(a);
+  const quoteNodes = (pdfContent || []).filter((n) => n.table);
+  check("quote run: pdf renders one quote table", quoteNodes.length === 1);
+  const cell = quoteNodes[0]?.table?.body?.[0]?.[0] || {};
+  const stack = Array.isArray(cell.stack) ? cell.stack : [];
+  check(
+    "quote run: pdf quote cell stacks real paragraphs",
+    stack.length === 2 &&
+      JSON.stringify(stack[0].text) === JSON.stringify([{ text: "quoted line one", fontSize: 11, lineHeight: 1.45 }]) &&
+      JSON.stringify(stack[1].text) === JSON.stringify([{ text: "quoted line two", fontSize: 11, lineHeight: 1.45 }])
+  );
+
+  // A single break inside a quote is a hard line break, not a paragraph.
+  const verse = article({
+    segments: [
+      { type: "quote", html: "verse A<br>verse B" },
+      { type: "quote", html: "verse C" },
+    ],
+  });
+  await XCONVERT.buildPdf(verse);
+  const vCell = ((pdfContent || []).filter((n) => n.table)[0]?.table?.body?.[0]?.[0]) || {};
+  const vStack = Array.isArray(vCell.stack) ? vCell.stack : [];
+  check(
+    "quote run: single hard break stays a line inside one paragraph",
+    vStack.length === 2 &&
+      JSON.stringify(vStack[0].text) ===
+        JSON.stringify([
+          { text: "verse A", fontSize: 11, lineHeight: 1.45 },
+          { text: "\n" },
+          { text: "verse B", fontSize: 11, lineHeight: 1.45 },
+        ]) &&
+      JSON.stringify(vStack[1].text) ===
+        JSON.stringify([{ text: "verse C", fontSize: 11, lineHeight: 1.45 }])
+  );
+}
+
+{
+  // E-ink contrast: secondary text and links darkened; block cues keep the
+  // PR #7 border convention (#999) instead of Twitter-blue accents that
+  // dither to light gray on a 6" grayscale panel.
+  const a = article({
+    byline: { name: "Jane Doe" },
+    segments: [
+      { type: "text", html: "text with <a href=\"https://x.com\">a link</a>" },
+      { type: "quote", html: "quoted" },
+      { type: "separator" },
+      { type: "image", src: "photo.png", alt: "caption" },
+    ],
+  });
+  const { blob } = await XCONVERT.buildEpub(a);
+  const zip = await unzip(blob);
+  const css = await zip.file("OEBPS/style.css").async("string");
+  check("e-ink epub: no twitter-blue accents left", !css.includes("#1d9bf0"));
+  check("e-ink epub: byline darkened", /p\.byline \{ color: #333/.test(css));
+  check("e-ink epub: source link darkened + underlined", /p\.source a \{ color: #333; text-decoration: underline/.test(css));
+  check("e-ink epub: quote border matches the pre/hr cue (#999)", /blockquote \{[^}]*border-left: 3px solid #999/.test(css));
+  check("e-ink epub: figcaption darkened", /figcaption \{[^}]*color: #333/.test(css));
+
+  await XCONVERT.buildPdf(a);
+  const stringRun = (nodes, pred) => allStringRuns(nodes).filter(pred);
+  const blue = (n) => String(n.color || "").toLowerCase() === "#1d9bf0";
+  check("e-ink pdf: no twitter-blue text runs", stringRun(pdfContent || [], blue).length === 0);
+  check(
+    "e-ink pdf: header URL darkened",
+    stringRun(pdfContent || [], (n) => String(n.text || "").startsWith("https://x.com/janedoe")).every((n) => n.color === "#333")
+  );
+  check(
+    "e-ink pdf: byline darkened",
+    stringRun(pdfContent || [], (n) => String(n.text || "").startsWith("by Jane Doe")).every((n) => n.color === "#333")
+  );
+  const canvases = [];
+  const walk = (n) => {
+    if (n == null || typeof n !== "object") return;
+    if (Array.isArray(n.canvas)) canvases.push(...n.canvas);
+    for (const v of Object.values(n)) walk(v);
+  };
+  (pdfContent || []).forEach(walk);
+  check(
+    "e-ink pdf: separators/quote border darkened",
+    canvases.length === 2 && canvases.every((c) => c.lineColor === "#999")
+  );
+}
+
+{
+  // PDF header URL overflow: pdfmake wraps long URLs, force-breaking
+  // unbreakable runs at the measure. Lock the behavior in at the produced
+  // PDF-stream level: a 300-char unbreakable URL must wrap onto 3+ lines,
+  // and every drawn line must start inside the right margin (555.28 = page
+  // width 595.28 - 40pt margin).
+  const inflate = async (b) => {
+    const zlib = await import("node:zlib");
+    const buf = Buffer.from(await b.arrayBuffer());
+    const chunks = [];
+    for (let i = 0; i < buf.length; ) {
+      const s = buf.indexOf("stream\n", i);
+      if (s < 0) break;
+      const e = buf.indexOf("endstream", s);
+      if (e < 0) break;
+      try { chunks.push(zlib.inflateSync(buf.subarray(s + 7, e - 1)).toString("latin1")); } catch {}
+      i = e + 9;
+    }
+    return chunks.join("\n");
+  };
+  const headerLines = (streams) => {
+    // text-drawing ops on page 1: track Tm line starts; same-y fragments
+    // belong to the same visual line. Footer (y ≈ 32) is excluded.
+    const ys = [];
+    let x = 0, y = 0;
+    for (const raw of streams.split("\n")) {
+      const line = raw.trim();
+      const tm = /^1 0 0 1 ([\d.-]+) ([\d.-]+) Tm$/.exec(line);
+      if (tm) {
+        x = parseFloat(tm[1]);
+        y = parseFloat(tm[2]);
+        continue;
+      }
+      if (/TJ$/.test(line) && y > 40 && ys.every((v) => v.y !== y)) ys.push({ y, x });
+    }
+    return ys;
+  };
+
+  const long = `https://x.com/${"d".repeat(300)}`;
+  const a = article({ url: long, segments: [] });
+  const { blob } = await XCONVERT.buildPdf(a);
+  const ys = headerLines(await inflate(blob));
+  // baseline lines: title, byline, first URL line, …
+  check("pdf header url: page has text at all", ys.length >= 4);
+  check("pdf header url: long unbreakable URL wraps to 3+ lines", ys.length >= 6);
+  check(
+    "pdf header url: every drawn line starts inside the right margin",
+    ys.every((v) => v.x < 555.28)
+  );
 }
 
 if (failed) {
