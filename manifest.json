@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X Article to Kobo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Export X (Twitter) long-form Articles to EPUB or PDF, download locally, and optionally upload to a Google Drive folder (e.g. Rakuten Kobo).",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqvyoS6x4yM2nlNc0WVeErX44mfR+VrhXXOlkGf6k+4ODga5m4aAcsJYSx5Mj1KXR7S7k2gfoJBkEt99SBbBGVP3ig3Nlt8K8ClT5izoMiG+4h+DOH41GRZZQMNlYNp0KbILiHh5I2ankU75iIJMmZZ39tfznXm5DVAC0bgANOmo/BlK0MHUUFxBfb2pPSTpW8UQCpanhIeUfj/oiJnq97LpiemS/4WawJEZkhLg+o62FqQKqk7sP1iOBLQuXhpggGHz0EDMM2iJ9PxJXwvxPS9HN6p4vl6Z8CsOM2Ac8MUZf026IznXdvsjIIssx5KKHdKfTr2+WB3BjNX61zSMOuQIDAQAB",
   "oauth2": {
