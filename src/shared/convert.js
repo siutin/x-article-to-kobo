@@ -151,25 +151,46 @@
     return !!xhtmlInline(html).replace(/<br\s*\/?>/g, "").trim();
   }
 
+  // Draft.js emits one `<blockquote data-block>` per source line, so a
+  // multi-line quote arrives as a run of adjacent quote segments. Rendered
+  // as-is they become N separate bordered blocks with gaps between them; a
+  // quotation should flow as one continuous block. Join the run with a break
+  // pair so the block-level treatment (EPUB: <p> split; PDF: paragraph stack)
+  // fans it back out inside a single blockquote.
+  function mergeQuoteRuns(segments) {
+    const out = [];
+    for (const seg of segments) {
+      const prev = out[out.length - 1];
+      if (seg.type === "quote" && prev && prev.type === "quote") {
+        prev.html = `${prev.html}<br><br>${seg.html}`;
+      } else {
+        out.push(Object.assign({}, seg));
+      }
+    }
+    return out;
+  }
+
   function visibleSegments(article) {
-    return (article.segments || [])
-      .filter((seg) => {
-        switch (seg.type) {
-          case "text":
-          case "heading":
-          case "quote":
-            return hasVisibleText(seg.html);
-          case "list":
-            return (seg.items || []).some(hasVisibleText);
-          default:
-            return true;
-        }
-      })
-      .map((seg) =>
-        seg.type === "list"
-          ? Object.assign({}, seg, { items: seg.items.filter(hasVisibleText) })
-          : seg
-      );
+    return mergeQuoteRuns(
+      (article.segments || [])
+        .filter((seg) => {
+          switch (seg.type) {
+            case "text":
+            case "heading":
+            case "quote":
+              return hasVisibleText(seg.html);
+            case "list":
+              return (seg.items || []).some(hasVisibleText);
+            default:
+              return true;
+          }
+        })
+        .map((seg) =>
+          seg.type === "list"
+            ? Object.assign({}, seg, { items: seg.items.filter(hasVisibleText) })
+            : seg
+        )
+    );
   }
 
   // ---- EPUB ------------------------------------------------------------------
@@ -183,17 +204,17 @@
   const EPUB_CSS = (cjk) => `
 ${cjk ? '@font-face { font-family: "XATK CJK"; src: url("fonts/cjk.otf"); }\n' : ""}body { font-family: Georgia, "Times New Roman"${cjk ? ', "XATK CJK"' : ""}, serif; margin: 0; line-height: 1.55; color: #111; text-indent: 0; }
 h1.title { font-size: 1.5em; margin-bottom: 0.2em; }
-p.byline { color: #555; font-size: 0.9em; margin-top: 0; }
+p.byline { color: #333; font-size: 0.9em; margin-top: 0; }
 p.source { font-size: 0.8em; word-wrap: break-word; overflow-wrap: break-word; }
-p.source a { color: #1d9bf0; }
+p.source a { color: #333; text-decoration: underline; }
 h1,h2,h3,h4,h5,h6 { font-family: Helvetica, Arial${cjk ? ', "XATK CJK"' : ""}, sans-serif; line-height: 1.25; }
 p { margin: 0 0 0.9em 0; text-indent: 0; orphans: 2; widows: 2; }
-blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid #1d9bf0; color: #333; }
+blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid #999; color: #333; }
 pre { border: 1px solid #999; padding: 0.7em; font-family: "Courier New"${cjk ? ', "XATK CJK"' : ""}, monospace; font-size: 0.85em; white-space: pre-wrap; word-wrap: break-word; }
 code { font-family: "Courier New"${cjk ? ', "XATK CJK"' : ""}, monospace; font-size: 0.9em; }
 figure { margin: 1em 0; text-align: center; }
 figure img { max-width: 100%; height: auto; }
-figcaption { font-size: 0.8em; color: #666; margin-top: 0.3em; }
+figcaption { font-size: 0.8em; color: #333; margin-top: 0.3em; }
 div.math { font-style: italic; color: #333; margin: 0.8em 0; padding: 0.5em; }
 div.math.display { text-align: center; }
 hr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }
@@ -300,6 +321,9 @@ hr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }
   }
 
   // Dominant-script guess for dc:language — Kobo uses it for CJK line-breaking.
+  // Han covers Ext-A (U+3400–4DBF) alongside the URO; hangul covers the jamo
+  // blocks (U+1100–11FF compat. U+3130–318F) as well as precomposed syllables,
+  // or Korean titles written in jamo would read as "en".
   function detectLang(article) {
     const s = JSON.stringify(article);
     let han = 0,
@@ -307,9 +331,14 @@ hr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }
       hangul = 0;
     for (const ch of s) {
       const c = ch.codePointAt(0);
-      if (c >= 0x4e00 && c <= 0x9fff) han++;
+      if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff)) han++;
       else if (c >= 0x3040 && c <= 0x30ff) kana++;
-      else if (c >= 0xac00 && c <= 0xd7af) hangul++;
+      else if (
+        (c >= 0x1100 && c <= 0x11ff) ||
+        (c >= 0x3130 && c <= 0x318f) ||
+        (c >= 0xac00 && c <= 0xd7af)
+      )
+        hangul++;
     }
     if (hangul > han + kana) return "ko";
     if (kana > 0 && kana >= han * 0.2) return "ja";
@@ -469,7 +498,7 @@ ${body}
         case "A": {
           const href = node.getAttribute("href") || "";
           s.link = href;
-          s.color = "#1d9bf0";
+          s.color = "#333";
           s.decoration = "underline";
           break;
         }
@@ -499,7 +528,7 @@ ${body}
   const QUOTE_LAYOUT = {
     hLineWidth: () => 0,
     vLineWidth: (i) => (i === 0 ? 3 : 0),
-    vLineColor: () => "#1d9bf0",
+    vLineColor: () => "#999",
     paddingLeft: () => 10,
     paddingRight: () => 8,
     paddingTop: () => 5,
@@ -555,16 +584,26 @@ ${body}
           );
           break;
         }
-        case "quote":
+        case "quote": {
+          // Mirror the EPUB blockquote: a <br> run inside one source block is
+          // fake paragraph spacing, so the cell carries a stack of real
+          // paragraphs (the runs cell below keeps the left-border cue).
+          const paras = splitBreakParagraphs(seg.html);
           content.push({
             table: {
               widths: ["*"],
-              body: [[{ text: htmlToRuns(seg.html, BODY) }]],
+              body: [[{
+                stack: paras.map((part, i) => ({
+                  text: htmlToRuns(part, BODY),
+                  margin: [0, 0, 0, i < paras.length - 1 ? 9 : 0],
+                })),
+              }]],
             },
             layout: QUOTE_LAYOUT,
             margin: [0, 0, 0, 10],
           });
           break;
+        }
         case "code":
           content.push({
             table: {
@@ -572,7 +611,7 @@ ${body}
               body: [[{
                 text: [
                   ...(seg.language
-                    ? [{ text: seg.language + "\n", color: "#657786", fontSize: 8 }]
+                    ? [{ text: seg.language + "\n", color: "#444", fontSize: 8 }]
                     : []),
                   { text: seg.text, fontSize: 9, preserveLeadingSpaces: true },
                 ],
@@ -605,7 +644,7 @@ ${body}
           if (!fetched || !fetched.dims.w) {
             content.push({
               text: `[image: ${seg.src}]`,
-              color: "#999",
+              color: "#444",
               fontSize: 9,
               margin: [0, 0, 0, 9],
             });
@@ -628,7 +667,7 @@ ${body}
             content.push({
               text: seg.alt,
               fontSize: 9,
-              color: "#666",
+              color: "#444",
               alignment: "center",
               margin: [0, 0, 0, 10],
             });
@@ -637,7 +676,7 @@ ${body}
         }
         case "separator":
           content.push({
-            canvas: [{ type: "line", x1: 0, y1: 0, x2: 515, y2: 0, lineColor: "#e1e8ed" }],
+            canvas: [{ type: "line", x1: 0, y1: 0, x2: 515, y2: 0, lineColor: "#999" }],
             margin: [0, 4, 0, 12],
           });
           break;
@@ -656,9 +695,10 @@ ${body}
     return btoa(s);
   }
 
-  // pdfmake has no per-glyph font fallback, so any text node containing
-  // non-WinAnsi text is routed wholesale to the embedded CJK font (it carries
-  // latin glyphs too). Walks text/ul/ol/table/columns/stack subtrees.
+  // pdfmake has no per-glyph font fallback, so any text node containing CJK
+  // text is routed wholesale to the embedded CJK font (it carries latin
+  // glyphs too). Non-CJK non-WinAnsi runs (Cyrillic etc.) stay on Roboto,
+  // whose TTF covers them. Walks text/ul/ol/table/columns/stack subtrees.
   function routeCjkRuns(node, font) {
     if (!font || node == null || typeof node !== "object") return;
     if (typeof node.text === "string" && XC.needsCjkFont(node.text))
@@ -718,16 +758,16 @@ ${body}
       ...(byline
         ? [{
             text: `by ${byline}${article.publishedAt ? ` · ${article.publishedAt.slice(0, 10)}` : ""}`,
-            color: "#536471",
+            color: "#333",
             fontSize: 11,
             margin: [0, 0, 0, 3],
           }]
         : []),
       ...(article.url
-        ? [{ text: article.url, link: article.url, color: "#1d9bf0", fontSize: 9 }]
+        ? [{ text: article.url, link: article.url, color: "#333", fontSize: 9 }]
         : []),
       {
-        canvas: [{ type: "line", x1: 0, y1: 0, x2: 515, y2: 0, lineColor: "#e1e8ed" }],
+        canvas: [{ type: "line", x1: 0, y1: 0, x2: 515, y2: 0, lineColor: "#999" }],
         margin: [0, 8, 0, 16],
       },
     ];
@@ -744,7 +784,7 @@ ${body}
         text: `${current} / ${total}`,
         alignment: "center",
         fontSize: 8,
-        color: "#999",
+        color: "#666",
         margin: [0, 8, 0, 0],
       }),
       content: [...header, ...segmentsToPdfContent(article, images)],

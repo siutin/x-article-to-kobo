@@ -1,12 +1,13 @@
 /*!
  * x-article-to-kobo — CJK font support, shared by the EPUB and PDF builders.
  *
- * Noto Sans CJK SC (~16 MB OTF, covers zh/ja/ko) is fetched once from jsdelivr,
- * kept in CacheStorage, and subset to the article's codepoints with hb-subset
- * (HarfBuzz wasm, vendored). Produces a ~100 KB font — a full embed would make
- * every CJK export unusably large, and the JS subsetters (fontkit) emit font
- * programs real readers reject. Attach points: XCONVERT.needsCjkFont,
- * XCONVERT.getCjkFont.
+ * Noto Sans CJK SC (~16 MB OTF, covers zh/ja/ko) is fetched once from jsdelivr
+ * (pinned to an immutable release tag — a mutable ref would let CacheStorage
+ * pin whatever bytes happened to arrive), kept in CacheStorage, and subset to
+ * the article's codepoints with hb-subset (HarfBuzz wasm, vendored). Produces
+ * a ~100 KB font — a full embed would make every CJK export unusably large,
+ * and the JS subsetters (fontkit) emit font programs real readers reject.
+ * Attach points: XCONVERT.needsCjkFont, XCONVERT.getCjkFont.
  */
 (function () {
   "use strict";
@@ -14,18 +15,23 @@
   const XC = (globalThis.XCONVERT = globalThis.XCONVERT || {});
 
   const CJK_FONT_URL =
-    "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf";
+    "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf";
 
-  // WinAnsi (cp1252-ish) coverage check — same rule as the worker: latin-1
-  // plus the extra punctuation the standard fonts can encode.
-  const CP1252_EXTRA =
-    "\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152" +
-    "\u017D\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161" +
-    "\u203A\u0153\u017E\u0178\u00A0";
-  const NON_WINANSI = new RegExp(
-    `[^\\x20-\\x7E${CP1252_EXTRA}\\xA1-\\xFF\\n\\t]`
-  );
-  XC.needsCjkFont = (s) => NON_WINANSI.test(String(s));
+  // CJK coverage trigger — actual CJK codepoints only. Non-CJK non-WinAnsi
+  // scripts (Cyrillic, Arabic, Devanagari, emoji) must not pull the ~16 MB
+  // Noto download: the EPUB falls back to the reader's own device fonts and
+  // pdfmake's TTF Roboto carries Latin/Greek/Cyrillic, while Noto CJK has no
+  // Arabic/Indic/emoji glyphs (an embedded "subset" would be pure dead weight).
+  //   U+1100–11FF  Hangul jamo               U+3130–318F  compat. jamo
+  //   U+3000–30FF  CJK punctuation + kana    U+FF01–FF9F  full/halfwidth forms
+  //   U+3400–4DBF  Han Ext-A                 U+4E00–9FFF  Han
+  //   U+F900–FAFF  CJK compat. ideographs    U+20000–2FA1F  Han Ext-B..F
+  const CJK_RANGES =
+    "\u1100-\u11FF\u3130-\u318F\u3000-\u30FF" +
+    "\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF" +
+    "\uFF01-\uFF9F\u{20000}-\u{2FA1F}";
+  const CJK_RE = new RegExp(`[${CJK_RANGES}]`, "u");
+  XC.needsCjkFont = (s) => CJK_RE.test(String(s));
 
   // ---- hb-subset wasm ------------------------------------------------------
   // The wasm binary is vendored; in the extension it loads from the package,
@@ -71,7 +77,8 @@
     const inBlob = hb.hb_blob_create(
       inPtr,
       src.length,
-      0, // HB_MEMORY_MODE_READONLY — blob borrows inPtr; destroyed before free
+      0, // HB_MEMORY_MODE_DUPLICATE — harfbuzz copies the buffer at create
+      // time, so inPtr can be freed once the blob is destroyed (hb-blob.h: 0 = duplicate)
       0,
       0
     );
