@@ -401,13 +401,33 @@
 
     // Pass 2: fuzzy keys. The overlap region must be emitted exactly once,
     // keeping the newer capture's rendering of shared blocks.
+    //
+    // Separator guard (audit item #21): `{type:"separator"}` segments carry
+    // no content, so fuzzySegEqual pairs any <hr> with any other. A
+    // misaligned window seam whose edge pair is two different separators
+    // could then silently consume a boundary rule. Requiring exact identity
+    // instead would make a legitimately shared <hr> at a fuzzy seam fall
+    // through to the concatenation fallback and duplicate whole blocks, so
+    // the overlap is kept but both sides' edge separators are emitted — a
+    // boundary <hr> is never silently dropped, no text is duplicated, and
+    // the worst case is two rules rendering stacked (the same <hr>
+    // remounted between captures).
     if (contains(next, existing, fuzzySegEqual)) return next;
     if (contains(existing, next, fuzzySegEqual)) return existing;
-    const fuzzyOverlap = boundaryOverlap(existing, next, fuzzySegEqual);
-    if (fuzzyOverlap > 0) {
-      return existing
-        .slice(0, existing.length - fuzzyOverlap)
-        .concat(next);
+    const fuzzyOverlap = fuzzyBoundaryOverlap(existing, next);
+    if (fuzzyOverlap.n > 0) {
+      const n = fuzzyOverlap.n;
+      const head = existing.slice(0, existing.length - n);
+      const parts = [head];
+      if (fuzzyOverlap.leadSep) {
+        parts.push([existing[existing.length - n]]);
+      }
+      parts.push(next.slice(0, n));
+      if (fuzzyOverlap.trailSep && !(n === 1 && fuzzyOverlap.leadSep)) {
+        parts.push([existing[existing.length - 1]]);
+      }
+      parts.push(next.slice(n));
+      return [].concat(...parts);
     }
     return existing.concat(next);
   }
@@ -416,6 +436,32 @@
   // segments are the same logical block when their stable core matches even
   // if X rewrote volatile parts between captures (whitespace/case, link
   // hrefs resolved late, image query params or alt filled in later).
+  // Fuzzy boundary alignment with the separator edge guard described at the
+  // pass-2 call site: same shape as boundaryOverlap, but the result records
+  // when the first (leadSep) or last (trailSep) pair of the alignment is two
+  // different separator segments, so the merge can emit both sides' rule
+  // instead of consuming one.
+  function fuzzyBoundaryOverlap(a, b) {
+    const isSep = (s) => !!s && s.type === "separator";
+    for (let n = Math.min(a.length, b.length); n > 0; n--) {
+      let aligned = true;
+      let leadSep = false;
+      let trailSep = false;
+      for (let i = 0; i < n; i++) {
+        const x = a[a.length - n + i];
+        const y = b[i];
+        if (!fuzzySegEqual(x, y)) {
+          aligned = false;
+          break;
+        }
+        if (i === 0 && isSep(x) && isSep(y) && x !== y) leadSep = true;
+        if (i === n - 1 && isSep(x) && isSep(y) && x !== y) trailSep = true;
+      }
+      if (aligned) return { n, leadSep, trailSep };
+    }
+    return { n: 0, leadSep: false, trailSep: false };
+  }
+
   function fuzzySegEqual(a, b) {
     if (a === b) return true;
     if (!a || !b || a.type !== b.type) return false;
@@ -453,6 +499,9 @@
           )
         );
       case "separator":
+        // Content-free: any separator pairs with any other. The merge's
+        // fuzzyBoundaryOverlap refuses such a pair at an overlap edge so a
+        // misaligned seam cannot silently consume a boundary <hr>.
         return true;
       default:
         return JSON.stringify(a) === JSON.stringify(b);

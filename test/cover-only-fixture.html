@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Cover Only | Jane Doe (@janedoe) on X</title>
+<!-- Canonical metas are server-rendered, so the cover resolves from
+     og:image — the read view's only image is the cover itself. -->
+<meta property="og:title" content="Cover Only">
+<meta property="og:image" content="https://pbs.twimg.com/media/cover-only.jpg">
+<meta property="article:published_time" content="2026-11-09T08:00:00.000Z">
+<meta name="author" content="Jane Doe">
+<meta name="twitter:creator" content="@janedoe">
+</head>
+<body>
+
+<!-- Cover-only article (hardening item #21): the read view renders one
+     image and no text blocks. Detection succeeds and extraction returns
+     exactly one image segment — the cover — which the cover-dedupe step in
+     main.js then removes. The export must be refused (the "empty" error
+     code) instead of shipping a book that contains nothing but the cover. -->
+<main>
+  <header>
+    <div class="col">
+      <h1>Cover Only</h1>
+      <div><div>Jane Doe</div><div>@janedoe</div><div>Nov 9</div></div>
+    </div>
+  </header>
+
+  <div data-testid="twitterArticleReadView">
+    <div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/cover-only.jpg" alt=""></div>
+  </div>
+</main>
+
+</body>
+</html>

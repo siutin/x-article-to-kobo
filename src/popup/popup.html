@@ -24,6 +24,8 @@
   #result.err { color: #c01f1f; display: block; }
   #drive { font-size: 11px; color: #657786; margin-top: 10px; }
   #drive a { color: #1d9bf0; }
+  #exportanyway { margin-top: 8px; width: 100%; padding: 6px 0; font-size: 12px; font-weight: 600; background: #fff; color: #1d9bf0; border: 1px solid #1d9bf0; border-radius: 6px; cursor: pointer; }
+  #exportanyway[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -41,6 +43,9 @@
 </div>
 <div id="prog"><div id="progbar"></div></div>
 <p id="result"></p>
+<!-- Shown only when extraction is refused as thin-content: re-runs the
+     refused export with the heuristic bypassed for that attempt. -->
+<button id="exportanyway" type="button" hidden>Export anyway</button>
 <p id="drive"></p>
 <script src="popup.js"></script>
 </body>

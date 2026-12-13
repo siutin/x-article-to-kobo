@@ -45,7 +45,10 @@
  *      the newer rendering instead of duplicating everything from the
  *      seam onward, distinct code blocks are never fuzzy-collapsed,
  *      unrelated snapshots still concatenate without loss, and a single
- *      snapshot passes through untouched.
+ *      snapshot passes through untouched. Separator segments (content-
+ *      free, audit item #21) can no longer be silently consumed as
+ *      overlap: a misaligned seam whose edge pair is two different <hr>s
+ *      keeps both rules.
  *  14. Minimum-content heuristic (hardening item #16): a gated shell that
  *      still ships [data-article-body-html] (gated-shell-fixture.html) is
  *      rejected as thin-content through the real XATK_EXTRACT path, while
@@ -53,6 +56,16 @@
  *      borderline-but-legitimate short article (short-article-fixture.html)
  *      all pass; shell-heavy and phrase-based gates, plus the "subscribe to
  *      my newsletter" false-positive guard, are covered synthetically.
+ *      Audit item #21: the refusal carries words/gated detail, the popup's
+ *      force flag ("export anyway") bypasses the heuristic for one attempt
+ *      and re-arms afterwards, and a cover-only article
+ *      (cover-only-fixture.html) is refused with the "empty" error code
+ *      instead of shipping a cover-only book.
+ *  15. End-to-end (audit item #21): one test drives scroll-sweep extraction
+ *      → mergeSnapshots → assessContent together through the popup-facing
+ *      XATK_EXTRACT entry — a virtualized article with a fuzzy seam image
+ *      lands over the threshold, a short swept article lands under it and
+ *      still exports, as designed.
  */
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -726,6 +739,78 @@ check(
       countOf(unrelated, "Paragraph 5") === 1 &&
       countOf(unrelated, "Paragraph 6") === 1
   );
+
+  // Separator edge guard (audit item #21): {type:"separator"} segments are
+  // content-free, so before the guard any separator fuzzy-equals any other
+  // and a misaligned window seam whose edge pair is two different <hr>s
+  // silently consumed a boundary rule. The merge now emits both sides' edge
+  // separators, so every <hr> survives and no text is duplicated either.
+  const SEP_A = { type: "separator" };
+  const SEP_B = { type: "separator" }; // a different <hr> element
+  // Volatile rewrites of the same paragraph: distinct keys, equal core.
+  const fuzzyA = (n) => ({ type: "text", html: `paragraph ${n} of the article.` });
+  const fuzzyB = (n) => ({ type: "text", html: `Paragraph ${n}  of the article.` });
+  const countNorm = (segs, needle) =>
+    segs.filter((s) =>
+      XATK.normalizeForCompare(segText(s)).includes(
+        XATK.normalizeForCompare(needle)
+      )
+    ).length;
+
+  // Worst case, leading edge: the seam's first pair is two different
+  // separators, which used to let the fuzzy pass align one block off and
+  // drop existing's boundary <hr>.
+  const seamLead = XATK.mergeSnapshots(
+    [P(1), SEP_A, P(2), P(3)],
+    [SEP_B, fuzzyA(2), fuzzyA(3), P(4)]
+  );
+  check(
+    "merge: different separators at the seam edge — both <hr>s survive",
+    seamLead.filter((s) => s.type === "separator").length === 2
+  );
+  check(
+    "merge: separator-edge misalignment duplicates no text",
+    countNorm(seamLead, "Paragraph 1") === 1 &&
+      countNorm(seamLead, "Paragraph 2") === 1 &&
+      countNorm(seamLead, "Paragraph 3") === 1 &&
+      countNorm(seamLead, "Paragraph 4") === 1
+  );
+
+  // Worst case, trailing edge: the seam's last pair is two different
+  // separators (the exact pass cannot align because the paragraph keys
+  // differ, so the fuzzy pass would previously consume SEP_A).
+  const seamTrail = XATK.mergeSnapshots(
+    [P(1), fuzzyA(2), SEP_A],
+    [fuzzyB(2), SEP_B, P(3)]
+  );
+  check(
+    "merge: different separators at the seam end — both <hr>s survive",
+    seamTrail.filter((s) => s.type === "separator").length === 2
+  );
+  check(
+    "merge: trailing separator-edge misalignment duplicates no text",
+    countNorm(seamTrail, "Paragraph 1") === 1 &&
+      countNorm(seamTrail, "Paragraph 2") === 1 &&
+      countNorm(seamTrail, "Paragraph 3") === 1
+  );
+
+  // A legitimately shared <hr> inside a fuzzy seam (neighbours rewritten)
+  // must still merge to a single rule — interior separator pairs keep
+  // fuzzy-equaling.
+  const seamInterior = XATK.mergeSnapshots(
+    [P(1), SEP_A, { type: "image", src: "https://pbs.twimg.com/media/seam.jpg" }],
+    [
+      fuzzyA(1),
+      SEP_B,
+      { type: "image", src: "https://pbs.twimg.com/media/seam.jpg?format=jpg" },
+      P(2),
+    ]
+  );
+  check(
+    "merge: shared <hr> inside a fuzzy seam still merges once",
+    seamInterior.length === 4 &&
+      seamInterior.filter((s) => s.type === "separator").length === 1
+  );
 }
 
 // ---- 14. Minimum-content heuristic: gated shell vs. legitimate short article --
@@ -772,8 +857,10 @@ check(
   require_(path.join(here, "../src/content/main.js"));
   globalThis.setInterval = realSetInterval;
 
-  const extractVia = () =>
-    new Promise((res) => onMessage({ type: "XATK_EXTRACT" }, null, res));
+  const extractVia = (extra) =>
+    new Promise((res) =>
+      onMessage({ type: "XATK_EXTRACT", ...(extra || {}) }, null, res)
+    );
 
   {
     loadPage(
@@ -802,6 +889,69 @@ check(
     const a13b = XATK.assessContent(res.article.segments, null);
     check("short article: heuristic passes", a13b.ok === true && a13b.gated === false);
     check("short article: legitimately under the 60-word threshold", a13b.words > 0 && a13b.words < 60);
+  }
+
+  // Cover-only article (audit item #21): extraction yields exactly the cover
+  // image, which the cover-dedupe step consumes — the export must be refused
+  // with the "empty" error code, not shipped as a cover-only book.
+  {
+    loadPage(
+      readFileSync(path.join(here, "cover-only-fixture.html"), "utf8"),
+      "https://x.com/janedoe/article/999"
+    );
+    globalThis.window.XATK = XATK;
+    Object.defineProperty(globalThis.window.HTMLImageElement.prototype, "complete", {
+      configurable: true,
+      get: () => true, // skip extractComplete's image wait; not under test here
+    });
+    const d14c = XATK.detect();
+    check("cover-only: detection succeeds on the draft read view", d14c.mode === "article" && d14c.flavor === "draft");
+    const segs14c = XATK.extract(d14c);
+    check(
+      "cover-only: extraction returns exactly the cover image",
+      segs14c.length === 1 && segs14c[0].type === "image"
+    );
+    const cover14c = XATK.getCoverImage(d14c.container);
+    check(
+      "cover-only: the cover resolves to the same image",
+      !!cover14c && cover14c.split("?")[0] === segs14c[0].src.split("?")[0]
+    );
+    const res14c = await extractVia();
+    check(
+      "cover-only: XATK_EXTRACT refuses with the empty error code",
+      res14c && res14c.ok === false && res14c.error === "empty"
+    );
+  }
+
+  // The popup's "export anyway" override (audit item #21): the thin-content
+  // refusal carries enough detail to explain itself, a force-flagged retry
+  // bypasses the heuristic for that attempt, and the heuristic re-arms for
+  // the next attempt.
+  {
+    loadPage(
+      readFileSync(path.join(here, "gated-shell-fixture.html"), "utf8"),
+      "https://x.com/janedoe/article/777"
+    );
+    globalThis.window.XATK = XATK;
+    const refused14d = await extractVia();
+    check(
+      "override: thin-content refusal still reports without force",
+      refused14d &&
+        refused14d.ok === false &&
+        refused14d.error === "thin-content" &&
+        typeof refused14d.words === "number" &&
+        refused14d.gated === true
+    );
+    const forced14d = await extractVia({ force: true });
+    check(
+      "override: force flag exports despite the thin-content refusal",
+      !!(forced14d && forced14d.ok && forced14d.article && forced14d.article.segments.length)
+    );
+    const again14d = await extractVia();
+    check(
+      "override: heuristic re-arms for the next attempt",
+      again14d && again14d.ok === false && again14d.error === "thin-content"
+    );
   }
 
   globalThis.chrome = realChrome;
@@ -892,6 +1042,177 @@ check(
   void dom13e;
   void dom13f;
   void dom13g;
+}
+
+// ---- 15. End-to-end: scroll-sweep → mergeSnapshots → assessContent -----------
+//
+// Audit item #21: no single test drove the combined path. The sweep runs the
+// popup-facing XATK_EXTRACT entry (main.js) on a virtualized draft article
+// whose window seam is a fuzzy boundary — X rewrites the seam image's query
+// params between captures — so extractComplete must sweep, merge via the
+// fuzzy pass, and assessContent must judge the combined segment list.
+
+const mainPath = path.join(here, "../src/content/main.js");
+delete require_.cache[mainPath]; // re-run the IIFE for a fresh listener
+const realSetInterval15 = globalThis.setInterval;
+const realChrome15 = globalThis.chrome;
+globalThis.setInterval = () => 0;
+let onMessage15 = null;
+globalThis.chrome = {
+  runtime: {
+    onMessage: { addListener: (fn) => (onMessage15 = fn) },
+    sendMessage: async () => {},
+  },
+};
+globalThis.window.XATK = XATK;
+require_(mainPath);
+globalThis.setInterval = realSetInterval15;
+const extractVia15 = (extra) =>
+  new Promise((res) =>
+    onMessage15({ type: "XATK_EXTRACT", ...(extra || {}) }, null, res)
+  );
+
+{
+  // 24 Draft blocks with a tweetPhoto at index 8 — inside the window seam
+  // (windows of 10 with 2-block overlap: 0–9, 8–17, 16–23).
+  const dom15 = loadPage(
+    "<!DOCTYPE html><html><body><div data-testid='twitterArticleReadView' id='rv'></div></body></html>",
+    ARTICLE_URL
+  );
+  globalThis.window.XATK = XATK;
+  Object.defineProperty(dom15.window.HTMLImageElement.prototype, "complete", {
+    configurable: true,
+    get: () => true, // the image-wait timeout is not under test
+  });
+  const doc15 = dom15.window.document;
+  const N15 = 24;
+  const children15 = [];
+  for (let i = 0; i < N15; i++) {
+    if (i === 8) {
+      const photo = doc15.createElement("div");
+      photo.setAttribute("data-testid", "tweetPhoto");
+      const img = doc15.createElement("img");
+      img.src = "https://pbs.twimg.com/media/seam-photo.jpg";
+      photo.appendChild(img);
+      children15.push(photo);
+      continue;
+    }
+    const block = doc15.createElement("div");
+    block.setAttribute("data-block", "true");
+    const span = doc15.createElement("span");
+    span.textContent = `Paragraph ${i} of the end-to-end article.`;
+    block.appendChild(span);
+    children15.push(block);
+  }
+  let renders15 = 0;
+  const renderPage15 = (y) => {
+    const start = y < 1000 ? 0 : y < 2000 ? 8 : 16;
+    const rv = doc15.getElementById("rv");
+    rv.innerHTML = "";
+    for (let i = start; i < Math.min(N15, start + 10); i++) {
+      rv.appendChild(children15[i]);
+    }
+    renders15 += 1;
+    // X rewrites media query params when it remounts the seam image, so the
+    // seam keys never match exactly and the merge must take the fuzzy pass.
+    const img = rv.querySelector("img");
+    if (img) {
+      img.src = renders15 % 2
+        ? "https://pbs.twimg.com/media/seam-photo.jpg"
+        : "https://pbs.twimg.com/media/seam-photo.jpg?format=jpg";
+    }
+  };
+  renderPage15(0);
+
+  // jsdom has no layout engine: pin the container height and turn scrollTo
+  // into the virtualization step, exactly what extractComplete sweeps against.
+  dom15.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    return { top: 0, bottom: 3000, height: 3000, width: 700, left: 0, right: 700 };
+  };
+  dom15.window.scrollTo = (_x, y) => renderPage15(y);
+
+  const res15 = await extractVia15();
+  check(
+    "e2e: sweep+merge+assess exports the long article",
+    !!(res15 && res15.ok && res15.article)
+  );
+  const segs15 = res15.article ? res15.article.segments : [];
+  check(
+    "e2e: every block captured exactly once (23 paragraphs + 1 image)",
+    segs15.length === N15 &&
+      segs15.filter((s) => s.type === "image").length === 1
+  );
+  const texts15 = segs15.filter((s) => s.type === "text").map((s) => s.html);
+  check(
+    "e2e: paragraphs merged in order across the fuzzy seam",
+    texts15.length === N15 - 1 &&
+      texts15.every(
+        (t, i) => t === `Paragraph ${i < 8 ? i : i + 1} of the end-to-end article.`
+      )
+  );
+  const a15 = XATK.assessContent(segs15, null);
+  check(
+    "e2e: combined path lands over the content threshold",
+    a15.ok === true && a15.gated === false && a15.words >= 60
+  );
+  void dom15;
+}
+
+// The same combined path with a short swept article: two windows, no gating
+// signals — it must land under the threshold and still export, as designed.
+{
+  const dom15b = loadPage(
+    "<!DOCTYPE html><html><body><div data-testid='twitterArticleReadView' id='rvb'></div></body></html>",
+    ARTICLE_URL
+  );
+  globalThis.window.XATK = XATK;
+  const doc15b = dom15b.window.document;
+  const M15 = 6;
+  const blocks15b = [];
+  for (let i = 0; i < M15; i++) {
+    const block = doc15b.createElement("div");
+    block.setAttribute("data-block", "true");
+    const span = doc15b.createElement("span");
+    span.textContent = `Short but complete point ${i}.`;
+    block.appendChild(span);
+    blocks15b.push(block);
+  }
+  const render15b = (y) => {
+    const start = y < 1000 ? 0 : 2; // windows of 4 with a 2-block overlap
+    const rv = doc15b.getElementById("rvb");
+    rv.innerHTML = "";
+    for (let i = start; i < Math.min(M15, start + 4); i++) {
+      rv.appendChild(blocks15b[i]);
+    }
+  };
+  render15b(0);
+  dom15b.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    return { top: 0, bottom: 3000, height: 3000, width: 700, left: 0, right: 700 };
+  };
+  dom15b.window.scrollTo = (_x, y) => render15b(y);
+
+  const res15b = await new Promise((res) =>
+    onMessage15({ type: "XATK_EXTRACT" }, null, res)
+  );
+  check(
+    "e2e: short swept article still exports",
+    !!(res15b && res15b.ok && res15b.article)
+  );
+  check(
+    "e2e: short sweep merged both windows in order",
+    res15b.article &&
+      res15b.article.segments.length === M15 &&
+      res15b.article.segments.every(
+        (s, i) => s.type === "text" && s.html === `Short but complete point ${i}.`
+      )
+  );
+  const a15b = XATK.assessContent(res15b.article ? res15b.article.segments : [], null);
+  check(
+    "e2e: under-threshold verdict as designed (no gate)",
+    a15b.ok === true && a15b.gated === false && a15b.words >= 25 && a15b.words < 60
+  );
+  void dom15b;
+  globalThis.chrome = realChrome15;
 }
 
 if (failed) {
