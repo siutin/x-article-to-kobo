@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>My Gated Article | Jane Doe (@janedoe) on X</title>
+<!-- Canonical metas are server-rendered even behind the gate, so metadata
+     resolves while the body is paywalled. -->
+<meta property="og:title" content="My Gated Article">
+<meta property="og:image" content="https://pbs.twimg.com/media/og_cover.jpg">
+<meta property="article:published_time" content="2026-11-05T12:00:00.000Z">
+<meta name="author" content="Jane Doe">
+<meta name="twitter:creator" content="@janedoe">
+</head>
+<body>
+
+<!-- Gated shell (the sneaky variant of gated-fixture.html): unlike the
+     logged-out page where no body hook renders at all, the gate here ships
+     the article shell — the [data-article-body-html] hook exists and holds
+     only the free preview plus the gate prompt. Detection succeeds, so the
+     popup shows "Article detected"; without the minimum-content heuristic
+     the export produces a near-empty book with just the teaser. -->
+<nav aria-label="Primary">
+  <a href="/home">Home</a> <a href="/explore">Explore</a>
+  <a href="/notifications">Notifications</a> <a href="/messages">Messages</a>
+  <a href="/i/bookmarks">Bookmarks</a> <a href="/janedoe">Profile</a>
+  <a href="/compose/post">Post</a> <a href="/i/spaces">Spaces</a>
+  <a href="/settings">Settings</a> <a href="/i/premium_sign_up">Premium</a>
+</nav>
+
+<main>
+  <header>
+    <div class="col">
+      <h1>My Gated Article</h1>
+      <div><div>Jane Doe</div><div>@janedoe</div><div>Nov 5</div><div>6 min read</div></div>
+    </div>
+  </header>
+
+  <div data-article-body-html>
+    <p>The first two preview lines are free, so the shell looks live.</p>
+    <p>Sign up to keep reading this article and unlock the rest.</p>
+  </div>
+</main>
+
+<aside aria-label="Related">
+  <h2>More from X</h2>
+  <a href="/reader1/article/1">The complete guide to portable media players</a>
+  <a href="/reader2/article/2">How e-ink devices handle long documents</a>
+  <a href="/reader3/article/3">Twenty tips for organising your reading list</a>
+  <a href="/reader4/article/4">What publishing on X means for writers</a>
+  <a href="/reader5/article/5">A deep dive into subscription publishing</a>
+</aside>
+
+<footer>
+  <a href="/tos">Terms of service</a> <a href="/privacy">Privacy policy</a>
+  <a href="/cookies">Cookie policy</a> <a href="/accessibility">Accessibility</a>
+  <a href="/ads">Advertising</a> <a href="/jobs">Careers</a>
+</footer>
+
+</body>
+</html>

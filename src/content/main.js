@@ -48,6 +48,14 @@
       );
     }
 
+    // Thin/gated page: the shell detected fine but only teaser text survived
+    // the gate. Refuse the export so no near-empty book is produced.
+    const assessment = XATK.assessContent(segments, detection.container);
+    if (!assessment.ok) {
+      XATK.log("minimum-content check rejected export", assessment);
+      return { ok: false, error: "thin-content" };
+    }
+
     return {
       ok: true,
       article: {
