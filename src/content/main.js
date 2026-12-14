@@ -22,7 +22,11 @@
     };
   }
 
-  async function handleExtract() {
+  // `message.force` is the popup's "export anyway" override (audit item #21):
+  // the thin-content heuristic can collide with an author's own phrasing, so
+  // the user may re-run the export with the heuristic bypassed for that
+  // attempt only.
+  async function handleExtract(message) {
     const detection = XATK.detect();
     if (detection.mode !== "article") {
       return { ok: false, error: "no-article" };
@@ -46,14 +50,29 @@
       segments = segments.filter(
         (s) => !(s.type === "image" && s.src && s.src.split("?")[0] === coverUrl.split("?")[0])
       );
+      // The filter can consume the last segment: a cover-only article (one
+      // image, no text) passes the pre-filter empty check above because the
+      // cover was still in `segments`. Re-check so a cover-only export is
+      // refused with the same "empty" code the popup's error map already
+      // explains, instead of shipping a book with nothing but a cover.
+      if (!segments.length) {
+        return { ok: false, error: "empty" };
+      }
     }
 
     // Thin/gated page: the shell detected fine but only teaser text survived
     // the gate. Refuse the export so no near-empty book is produced.
     const assessment = XATK.assessContent(segments, detection.container);
-    if (!assessment.ok) {
+    if (!assessment.ok && !(message && message.force)) {
       XATK.log("minimum-content check rejected export", assessment);
-      return { ok: false, error: "thin-content" };
+      // words/gated ride along so the popup can explain the refusal and
+      // offer the "export anyway" override.
+      return {
+        ok: false,
+        error: "thin-content",
+        words: assessment.words,
+        gated: assessment.gated,
+      };
     }
 
     return {
@@ -78,7 +97,7 @@
     }
 
     if (message.type === "XATK_EXTRACT") {
-      handleExtract()
+      handleExtract(message)
         .then(sendResponse)
         .catch((err) => {
           XATK.log("extraction failed", err);

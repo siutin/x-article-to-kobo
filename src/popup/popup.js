@@ -13,11 +13,15 @@
     download: $("download"), todrive: $("todrive"), result: $("result"),
     drive: $("drive"), prog: $("prog"), progbar: $("progbar"),
     fmtEpub: $("fmt-epub"), fmtPdf: $("fmt-pdf"),
+    exportAnyway: $("exportanyway"),
   };
 
   let probe = null;
   let driveOn = false;
   let format = "epub";
+  // Deliver target of the attempt that was refused as thin-content, so the
+  // "export anyway" override re-runs the same download/drive action.
+  let lastDeliver = "download";
 
   function setFormat(f) {
     format = f;
@@ -153,7 +157,10 @@
       "almost no article text found — this page is likely paywalled or behind a login; sign in to X, open the article, and try again",
   };
 
-  async function run(deliver) {
+  async function run(deliver, opts) {
+    // `force` bypasses the thin-content heuristic for this attempt only —
+    // the popup's "Export anyway" override.
+    const force = !!(opts && opts.force);
     const tab = await activeTab();
     if (!tab) return;
     if (deliver === "drive" && !driveOn) {
@@ -161,13 +168,15 @@
       chrome.runtime.openOptionsPage();
       return;
     }
+    lastDeliver = deliver;
     setBusy(true);
+    els.exportAnyway.hidden = true;
     els.result.style.display = "none";
     showProgress("Extracting article…");
 
     let extract;
     try {
-      extract = await chrome.tabs.sendMessage(tab.id, { type: "XATK_EXTRACT" });
+      extract = await chrome.tabs.sendMessage(tab.id, { type: "XATK_EXTRACT", force });
     } catch (err) {
       setBusy(false);
       hideProgress();
@@ -179,6 +188,13 @@
       hideProgress();
       const code = (extract && extract.error) || "unknown";
       showResult(`Extraction failed: ${EXTRACT_ERRORS[code] || code}`, false);
+      if (code === "thin-content") {
+        // The phrase rules can collide with an author's own wording ("keep
+        // reading this article on my blog", a quoted paywall line, a Premium
+        // mention), so a refused export stays overridable: offer a one-click
+        // retry with the heuristic bypassed for that attempt.
+        els.exportAnyway.hidden = false;
+      }
       return;
     }
 
@@ -213,6 +229,9 @@
 
   els.download.onclick = () => run("download");
   els.todrive.onclick = () => run("drive");
+  // Thin-content override: re-run the refused attempt with the heuristic
+  // bypassed (audit item #21).
+  els.exportAnyway.onclick = () => run(lastDeliver, { force: true });
 
   init();
 })();
